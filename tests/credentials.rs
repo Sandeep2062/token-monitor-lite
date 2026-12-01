@@ -181,7 +181,7 @@ fn tree_is_secret_free(
             *skipped += 1;
             return true;
         }
-        return match fs::read(path) {
+        let clean = match fs::read(path) {
             Ok(bytes) => {
                 *scanned += 1;
                 !contains_bytes(&bytes, secret)
@@ -191,6 +191,7 @@ fn tree_is_secret_free(
                 true
             }
         };
+        return clean;
     }
     if !metadata.is_dir() {
         return true;
@@ -199,9 +200,9 @@ fn tree_is_secret_free(
         *skipped += 1;
         return true;
     };
-    entries.filter_map(Result::ok).all(|entry| {
-        tree_is_secret_free(&entry.path(), secret, depth + 1, scanned, skipped)
-    })
+    entries
+        .filter_map(Result::ok)
+        .all(|entry| tree_is_secret_free(&entry.path(), secret, depth + 1, scanned, skipped))
 }
 
 #[cfg(target_os = "linux")]
