@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   push:
     tags: ["v*"]
+    # TEMPORARY: this branch push is how the workflow gets exercised, because
+    # GitHub only registers a workflow for `workflow_dispatch` once it is on the
+    # default branch. Removed in the next commit.
+    branches: ["platform-acceptance"]
 
 permissions:
   contents: read
