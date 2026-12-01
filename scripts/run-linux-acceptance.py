@@ -248,6 +248,12 @@ def _run(
     return result
 
 
+# The environment of the phase currently running, so `_wait_for` can report what
+# the window shows when it times out. Set once by `gui_phase`; a timeout is a
+# diagnostic path, never a control path.
+_ACTIVE_ENV: dict[str, str] | None = None
+
+
 def _wait_for(predicate: Any, description: str, timeout: float = GUI_TIMEOUT_SECONDS) -> Any:
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
@@ -259,12 +265,13 @@ def _wait_for(predicate: Any, description: str, timeout: float = GUI_TIMEOUT_SEC
         except (OSError, ValueError, subprocess.SubprocessError, json.JSONDecodeError) as error:
             last_error = error
         time.sleep(0.1)
+    visible = _visible_text(_ACTIVE_ENV) if _ACTIVE_ENV is not None else "<no environment>"
     if last_error is not None:
         raise ValueError(
             f"timed out waiting for {description}: {type(last_error).__name__}; "
-            f"visible text={_visible_text(env)[:600]}"
+            f"visible text={visible[:600]}"
         )
-    raise ValueError(f"timed out waiting for {description}; visible text={_visible_text(env)[:600]}")
+    raise ValueError(f"timed out waiting for {description}; visible text={visible[:600]}")
 
 
 def _visible_text(env: dict[str, str]) -> str:
@@ -373,6 +380,41 @@ def _find_node(
             continue
         return node
     return None
+
+
+def _scroll_to_top(env: dict[str, str], *, attempts: int = 12) -> None:
+    """Scroll the active view back to the top.
+
+    A wheel-up burst over the window; stops as soon as the monitoring card is back
+    in the tree, so it is a no-op when nothing scrolled.
+    """
+    for _ in range(attempts):
+        if _tree_contains(env, "Saved timezone"):
+            return
+        _run(["xdotool", "mousemove", "640", "420", "click", "--repeat", "5", "4"], env=env)
+    if not _tree_contains(env, "Saved timezone"):
+        raise ValueError("settings did not scroll back to the top")
+
+
+def _scroll_to(env: dict[str, str], fragment: str, *, attempts: int = 12) -> None:
+    """Scroll the active view until `fragment` is in the accessibility tree.
+
+    The Settings view is taller than the window, and the accessibility inspector
+    only reports what the toolkit has realised — content below the fold is absent
+    from the tree rather than merely offscreen. The credential panel grew, pushing
+    the migration report below it, so reaching that card means scrolling the view
+    the way a person would. `xdotool click 5` is a wheel-down over the window.
+
+    A no-op when the fragment is already visible, so an assertion that used to pass
+    without scrolling keeps passing for the same reason.
+    """
+    if _tree_contains(env, fragment):
+        return
+    for _ in range(attempts):
+        _run(["xdotool", "mousemove", "640", "420", "click", "--repeat", "5", "5"], env=env)
+        if _tree_contains(env, fragment):
+            return
+    raise ValueError(f"{fragment!r} did not come into view after scrolling")
 
 
 def _click_node(env: dict[str, str], node: dict[str, Any]) -> None:
@@ -703,6 +745,9 @@ def gui_phase(arguments: argparse.Namespace) -> dict[str, Any]:
         }
     )
 
+    global _ACTIVE_ENV
+    _ACTIVE_ENV = env
+
     dbus_pid: int | None = None
     xvfb: subprocess.Popen[bytes] | None = None
     window_manager: subprocess.Popen[bytes] | None = None
@@ -768,11 +813,15 @@ def gui_phase(arguments: argparse.Namespace) -> dict[str, Any]:
             json.dumps(settings_tree, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
+        _scroll_to(env, "Migration report")
         if not _tree_contains(env, "Migration report"):
             raise ValueError("migration report was not visible")
         artifacts.append(_screenshot(env, window_id, screenshots / "settings-migration.png"))
         checks.append({"name": "migration-report", "status": "passed"})
 
+        # Scrolling to the migration card moved the monitoring fields off-screen;
+        # bring them back before typing into the timezone.
+        _scroll_to_top(env)
         input_node = _wait_for(lambda: _text_input(_accessibility_tree(env)), "settings timezone input")
         _click_node(env, input_node)
         _run(["xdotool", "key", "ctrl+a"], env=env)

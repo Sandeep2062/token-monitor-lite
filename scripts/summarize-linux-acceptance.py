@@ -6,6 +6,11 @@ YAML block scalar is indentation-sensitive: an earlier version of the macOS job
 lost its closing marker that way, and the failure only surfaced after every check
 had passed.
 
+Reports are named explicitly rather than inferred from one work root, because the
+Linux phases deliberately use different roots: the GUI phase owns the fixture and
+the populated home, the resource phase needs a work root that does not yet exist,
+and the package phase writes under its own directory.
+
 Every phase is reported, including one whose report is missing, so an absent
 phase is visible in the summary instead of silently shrinking it. The command
 always exits 0: producing the summary must never be what fails a job whose
@@ -19,23 +24,20 @@ import json
 from pathlib import Path
 import sys
 
-def render(work_root: Path, resource_work_root: Path | None = None) -> list[str]:
-    # Each entry is (label, report path, display path). The resource harness needs
-    # a work root that does not exist yet, so it writes outside the shared parent;
-    # its report is read from wherever it actually landed rather than assumed to
-    # sit beside the others.
-    phases: list[tuple[str, Path, str]] = [
-        ("gui", work_root / "gui-report.json", "gui-report.json"),
-        ("package", work_root / "package/package-report.json", "package/package-report.json"),
-    ]
-    if resource_work_root is not None:
-        report = resource_work_root / "resource-report.json"
-        phases.insert(1, ("resource", report, str(report)))
 
+def render(
+    gui: Path | None,
+    resource: Path | None,
+    package: Path | None,
+    credential: Path | None,
+) -> list[str]:
     lines = ["### Linux acceptance", ""]
-    for label, path, shown in phases:
+    for label, path in (("gui", gui), ("resource", resource), ("package", package)):
+        if path is None:
+            lines.append(f"**{label}**: no report path given")
+            continue
         if not path.is_file():
-            lines.append(f"**{label}**: no report at `{shown}`")
+            lines.append(f"**{label}**: no report at `{path}`")
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -45,16 +47,14 @@ def render(work_root: Path, resource_work_root: Path | None = None) -> list[str]
 
         checks = data.get("checks", []) or []
         status = data.get("status", "unknown")
-        failed = [c for c in checks if c.get("status") == "failed"]
+        failed = [check for check in checks if check.get("status") == "failed"]
         lines.append(
             f"**{label}**: status={status} checks={len(checks)} failed={len(failed)}"
         )
         for check in failed:
-            measurement = check.get("measurement", "")
-            lines.append(f"  - FAIL {check.get('name')}: {measurement}")
+            lines.append(f"  - FAIL {check.get('name')}: {check.get('measurement', '')}")
 
-    credential = work_root / "credential-status.txt"
-    if credential.is_file():
+    if credential is not None and credential.is_file():
         lines.append(f"**credential**: {credential.read_text(encoding='utf-8').strip()}")
     else:
         lines.append("**credential**: no status recorded")
@@ -64,13 +64,21 @@ def render(work_root: Path, resource_work_root: Path | None = None) -> list[str]
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--work-root", required=True)
-    parser.add_argument("--resource-work-root")
+    parser.add_argument("--gui-report")
+    parser.add_argument("--resource-report")
+    parser.add_argument("--package-report")
+    parser.add_argument("--credential-status")
     arguments = parser.parse_args()
-    resource = (
-        Path(arguments.resource_work_root) if arguments.resource_work_root else None
-    )
-    for line in render(Path(arguments.work_root), resource):
+
+    def optional(raw: str | None) -> Path | None:
+        return Path(raw) if raw else None
+
+    for line in render(
+        optional(arguments.gui_report),
+        optional(arguments.resource_report),
+        optional(arguments.package_report),
+        optional(arguments.credential_status),
+    ):
         print(line)
     return 0
 

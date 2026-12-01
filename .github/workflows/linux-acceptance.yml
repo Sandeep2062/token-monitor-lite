@@ -78,8 +78,11 @@ jobs:
       - name: GUI acceptance
         run: |
           # The harness requires a work root and report path that do not exist
-          # yet, so neither is pre-created here.
-          work="$RUNNER_TEMP/linux-acceptance"
+          # yet, so neither is pre-created here. It also generates the fixture and
+          # the populated home under this root, and the resource phase consumes
+          # exactly those, so the two phases share one setup root rather than each
+          # building its own fixture.
+          work="$RUNNER_TEMP/linux-setup"
           rm -rf "$work"
           sha=$(sha256sum src/lib.rs | cut -d' ' -f1)
           python3 scripts/run-linux-acceptance.py gui \
@@ -93,20 +96,19 @@ jobs:
       # fails the idle-wakeup budget.
       - name: Resource acceptance
         run: |
-          # A separate root from the GUI phase: the resource harness insists on a
-          # work root that does not exist yet, and the GUI report already lives
-          # under the shared parent.
-          root="$RUNNER_TEMP/linux-resource"
-          work="$root/evidence"
+          # `--home` must be the home the GUI setup flow populated (it enables
+          # every catalog client there) and `--fixture-root` the fixture that flow
+          # generated. This harness refuses a work root that already exists, so
+          # `evidence` is deliberately not created.
+          setup="$RUNNER_TEMP/linux-setup"
+          work="$RUNNER_TEMP/linux-resource/evidence"
+          rm -rf "$RUNNER_TEMP/linux-resource"
           sha=$(sha256sum src/lib.rs | cut -d' ' -f1)
-          rm -rf "$root"; mkdir -p "$root"
-          # `evidence` is deliberately not created: the harness refuses a work
-          # root that already exists.
-          python3 scripts/generate-acceptance-fixture.py --output "$root/fixture"
+          test -f "$setup/fixture/manifest.json" || { echo "the GUI phase produced no fixture"; exit 1; }
           python3 scripts/run-linux-resource-acceptance.py \
             --binary "$PWD/target/release/token-monitor-lite" \
-            --home "$root/fixture/home" \
-            --fixture-root "$root/fixture" \
+            --home "$setup/fixture/home" \
+            --fixture-root "$setup/fixture" \
             --work-root "$work" \
             --report "$work/resource-report.json" \
             --source-snapshot-sha256 "$sha"
@@ -138,12 +140,12 @@ jobs:
       # than silently absent from the summary.
       - name: Credential acceptance
         run: |
-          mkdir -p "$RUNNER_TEMP/linux-acceptance"
+          mkdir -p "$RUNNER_TEMP/linux-setup"
           set +e
-          python3 scripts/run-linux-credential-session.py 2>&1 | tee "$RUNNER_TEMP/linux-acceptance/credential.log"
+          python3 scripts/run-linux-credential-session.py 2>&1 | tee "$RUNNER_TEMP/linux-setup/credential.log"
           status=${PIPESTATUS[0]}
           set -e
-          echo "credential_session_exit=$status" > "$RUNNER_TEMP/linux-acceptance/credential-status.txt"
+          echo "exit=$status" > "$RUNNER_TEMP/linux-setup/credential-status.txt"
           case "$status" in
             0) echo "CHECK credential-session=passed ok" ;;
             2) echo "CHECK credential-session=blocked environment lacks a component" ;;
@@ -168,6 +170,7 @@ jobs:
         with:
           name: linux-x86-64-acceptance
           path: |
+            ${{ runner.temp }}/linux-setup/**
             ${{ runner.temp }}/linux-acceptance/**
             ${{ runner.temp }}/linux-resource/**
           if-no-files-found: warn
@@ -177,6 +180,8 @@ jobs:
         if: always()
         run: |
           python3 scripts/summarize-linux-acceptance.py \
-            --work-root "$RUNNER_TEMP/linux-acceptance" \
-            --resource-work-root "$RUNNER_TEMP/linux-resource/evidence" \
+            --gui-report "$RUNNER_TEMP/linux-setup/gui-report.json" \
+            --resource-report "$RUNNER_TEMP/linux-resource/evidence/resource-report.json" \
+            --package-report "$RUNNER_TEMP/linux-setup/package/package-report.json" \
+            --credential-status "$RUNNER_TEMP/linux-setup/credential-status.txt" \
             >> "$GITHUB_STEP_SUMMARY"
