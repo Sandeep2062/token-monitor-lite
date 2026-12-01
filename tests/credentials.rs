@@ -181,7 +181,7 @@ fn tree_is_secret_free(
             *skipped += 1;
             return true;
         }
-        match fs::read(path) {
+        return match fs::read(path) {
             Ok(bytes) => {
                 *scanned += 1;
                 !contains_bytes(&bytes, secret)
@@ -190,7 +190,7 @@ fn tree_is_secret_free(
                 *skipped += 1;
                 true
             }
-        }
+        };
     }
     if !metadata.is_dir() {
         return true;
