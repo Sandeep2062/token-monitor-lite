@@ -16,10 +16,14 @@ permissions:
 
 jobs:
   macos-arm64:
-    # macos-14 is the Apple Silicon image: the bundle is arm64-only, and a run on
-    # an x86_64 image would either fail the architecture check or hide the
-    # mismatch behind Rosetta.
-    runs-on: macos-14
+    # Apple Silicon. The bundle is arm64-only, and an x86_64 image would either
+    # fail the architecture check or hide the mismatch behind Rosetta.
+    #
+    # `macos-14` is rejected by this repository's runner configuration
+    # ("The configuration 'macos-14-arm64-us-default' is not supported"), so the
+    # label in use is `macos-15`, which is what the one green run before this
+    # change used. The acceptance itself is image-agnostic; only the label is.
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
