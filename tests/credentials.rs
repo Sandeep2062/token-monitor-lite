@@ -86,10 +86,19 @@ fn native_adapter_completes_real_store_lifecycle_without_leaking_secret() {
         Ok(())
     };
     let shutdown = service.shutdown();
+    // The 15 s budget below covers the credential store: start, set, get, verify,
+    // delete. The leak scan afterwards walks the whole home directory, which on a
+    // CI runner is tens of thousands of files and has nothing to do with the
+    // backend's latency, so it is measured separately instead of being folded into
+    // a deadline it cannot meet.
+    let store_elapsed = started.elapsed();
     let leak_free = isolated_home_is_secret_free(&secret);
     secret.fill(0);
 
-    assert!(started.elapsed() <= Duration::from_secs(15));
+    assert!(
+        store_elapsed <= Duration::from_secs(15),
+        "credential_lifecycle_stage=store-too-slow elapsed={store_elapsed:?}"
+    );
     assert!(
         lifecycle.is_ok(),
         "credential_lifecycle_stage={failed_stage}-failed"
@@ -128,11 +137,16 @@ fn opaque_bytes(mut state: u128) -> Vec<u8> {
 /// scan reports how much of the tree it actually covered. A run that could read
 /// nothing is still a failure, because it proves nothing.
 fn isolated_home_is_secret_free(secret: &[u8]) -> bool {
-    let Some(home) = std::env::var_os("HOME") else {
+    // `HOME` is the Unix spelling. Windows uses `USERPROFILE`, and this probe also
+    // runs there, so reading only `HOME` reported a leak by way of returning false
+    // without scanning anything at all.
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        println!("credential_leak_scan result=no-home-directory");
         return false;
     };
     let home = Path::new(&home);
     if !home.is_absolute() || home.parent().is_none() {
+        println!("credential_leak_scan result=home-not-absolute");
         return false;
     }
     let mut scanned = 0_usize;
