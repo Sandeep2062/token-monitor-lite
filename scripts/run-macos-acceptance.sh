@@ -136,8 +136,16 @@ fi
 # The two ignored probes in the suite cover this. The read probe must answer
 # within its deadline; the write probe proves a real write/read/delete cycle and
 # only runs when asked, so it cannot leave a secret behind on a shared runner.
+# The lifecycle probe walks `$HOME` looking for the secret on disk, and treats an
+# unreadable file or one over 64 MiB as "not proven secret-free". The runner's real
+# /Users/runner contains both, so the probe must run against a private HOME: that is
+# the environment it was written for, and it makes the scan meaningful rather than
+# a scan of the runner image.
+cred_home="$WORK_ROOT/credential-home"
+mkdir -p "$cred_home"
+
 keychain_out="$WORK_ROOT/keychain-read.log"
-if cargo test --locked --all-features --test credentials \
+if HOME="$cred_home" cargo test --locked --all-features --test credentials \
     native_adapter_reports_available_or_unavailable_within_deadline -- --ignored --nocapture \
     >"$keychain_out" 2>&1; then
     if grep -q 'credential_adapter=available' "$keychain_out"; then
@@ -156,7 +164,7 @@ else
 fi
 
 keychain_write="$WORK_ROOT/keychain-write.log"
-if TOKEN_MONITOR_LIVE_CREDENTIAL_WRITE=1 cargo test --locked --all-features --test credentials \
+if HOME="$cred_home" TOKEN_MONITOR_LIVE_CREDENTIAL_WRITE=1 cargo test --locked --all-features --test credentials \
     native_adapter_completes_real_store_lifecycle_without_leaking_secret -- --ignored --nocapture \
     >"$keychain_write" 2>&1; then
     if grep -q 'credential_lifecycle=' "$keychain_write"; then
