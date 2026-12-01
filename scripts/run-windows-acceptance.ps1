@@ -60,7 +60,15 @@ function Get-TreeAcl {
 # Build the name from codepoints so this file stays ASCII. Covers Greek, CJK,
 # Cyrillic and an emoji, which is the range NTFS and the UTF-16 boundary must
 # all carry through correctly.
-$nonAsciiName = [string]::new([char[]]@(0x0394, 0x65E5, 0x0416, 0x1F600))
+#
+# The emoji is appended as a real string literal rather than as a [char]: U+1F600
+# is outside the BMP, so it is two UTF-16 code units and `[char]` rejects it with
+# "Value was either too large or too small" (the first version of this script did
+# exactly that and failed on the runner).
+$bmp = [string]::new([char[]]@(0x0394, 0x65E5, 0x0416))
+$emoji = [System.Char]::ConvertFromUtf32(0x1F600)
+$expected = $bmp + $emoji
+$nonAsciiName = $expected
 $nonAsciiRoot = Join-Path $WorkRoot "nonascii-$nonAsciiName"
 try {
     New-Item -ItemType Directory -Path $nonAsciiRoot -Force | Out-Null
@@ -68,9 +76,8 @@ try {
     # survive. A lossy ANSI conversion anywhere in the stack shows up here.
     $leaf = [System.IO.Path]::GetFileName($nonAsciiRoot)
     $restored = $leaf.Substring('nonascii-'.Length)
-    $expected = -join ([char[]]@(0x0394, 0x65E5, 0x0416, 0x1F600))
     Add-Check -Name 'non-ascii-path-roundtrip' -Passed ($restored -ceq $expected) `
-        -Detail ("len={0}" -f $restored.Length)
+        -Detail ("len={0} codepoints={1}" -f $restored.Length, $restored.Length)
 } catch {
     Add-Check -Name 'non-ascii-path-roundtrip' -Passed $false -Detail $_.Exception.Message
 }
