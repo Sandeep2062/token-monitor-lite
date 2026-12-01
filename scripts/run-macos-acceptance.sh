@@ -143,7 +143,10 @@ if cargo test --locked --all-features --test credentials \
     if grep -q 'credential_adapter=available' "$keychain_out"; then
         check keychain-probe passed "available"
     elif grep -q 'credential_adapter=unavailable' "$keychain_out"; then
-        # A locked/headless login keychain is a real state, not a product bug.
+        # A locked/nonexistent login keychain is a real state, not a product bug.
+        echo "--- keychain probe output ---"
+        tail -15 "$keychain_out" || true
+        echo "--- end keychain probe output ---"
         check keychain-probe skipped "keychain reported unavailable in this session"
     else
         check keychain-probe failed "probe produced no report"
@@ -162,7 +165,15 @@ if TOKEN_MONITOR_LIVE_CREDENTIAL_WRITE=1 cargo test --locked --all-features --te
         check keychain-lifecycle failed "no lifecycle report"
     fi
 else
-    check keychain-lifecycle failed "lifecycle probe exited non-zero"
+    # Surface the probe's own diagnosis. "exited non-zero" alone is not
+    # actionable, and the stage it failed at is what distinguishes a locked
+    # keychain from a real backend bug.
+    stage=$(grep -o 'stage=[a-z-]*' "$keychain_write" | tail -1 || true)
+    reason=$(grep -iE 'panicked|unavailable|error' "$keychain_write" | head -1 || true)
+    echo "--- keychain lifecycle output ---"
+    tail -20 "$keychain_write" || true
+    echo "--- end keychain lifecycle output ---"
+    check keychain-lifecycle failed "${stage:-no stage reported} ${reason}"
 fi
 
 # --- 4. GUI smoke ------------------------------------------------------------
@@ -236,11 +247,29 @@ if kill -0 "$res_pid" 2>/dev/null; then
         rss_after=$(ps -o rss= -p "$res_pid" | tr -d ' ')
 
         to_seconds() {
-            # ps TIME is [[dd-]hh:]mm:ss
-            printf '%s' "$1" | awk -F'[:.-]' '{
-                s = 0
-                for (i = 1; i <= NF; i++) s = s * 60 + $i
-                print s
+            # macOS `ps -o time` prints [[dd-]hh:]mm:ss[.cc]. The earlier version of
+            # this parser used one flat field split, which read "0:00.12" as 12
+            # seconds instead of 0.12 and reported 46% idle CPU for a process doing
+            # nothing. Parse the components by position instead.
+            printf '%s' "$1" | awk '{
+                raw = $1
+                days = 0
+                if ((dash = index(raw, "-")) > 0) {
+                    days = substr(raw, 1, dash - 1) + 0
+                    raw = substr(raw, dash + 1)
+                }
+                # `split` returns the component count; keep it, because the
+                # component itself is also read below.
+                n = split(raw, parts, ":")
+                seconds = 0
+                if (n >= 3) {
+                    seconds = parts[1] * 3600 + parts[2] * 60 + parts[3]
+                } else if (n == 2) {
+                    seconds = parts[1] * 60 + parts[2]
+                } else {
+                    seconds = parts[1] + 0
+                }
+                printf "%.3f\n", days * 86400 + seconds
             }'
         }
         before_s=$(to_seconds "$cpu_before")
