@@ -43,7 +43,8 @@ jobs:
             gnome-keyring libsecret-tools \
             libgtk-3-0 libxkbcommon-x11-0 libfontconfig1 \
             zenity sqlite3 \
-            libdbus-1-dev pkg-config
+            libdbus-1-dev pkg-config \
+            file binutils dpkg-dev desktop-file-utils appstream
           # `dbus` 0.9 links libdbus through libdbus-sys, which runs pkg-config at
           # build time, so the -dev package and pkg-config are build prerequisites
           # rather than runtime extras: without them `cargo check` panics inside the
@@ -54,7 +55,15 @@ jobs:
           pkg-config --modversion dbus-1
           python3 -c 'import pyatspi; print("pyatspi ok")'
           Xvfb -help >/dev/null 2>&1 && echo "Xvfb ok"
-          which matchbox-window-manager xdotool maim dbus-daemon gnome-keyring-daemon
+          # Every tool a later phase shells out to is checked here, so a missing
+          # package fails the install step with a clear message rather than
+          # surfacing as a confusing error in the middle of an acceptance phase.
+          for tool in matchbox-window-manager xdotool maim dbus-daemon \
+                      gnome-keyring-daemon desktop-file-validate appstreamcli \
+                      dpkg-deb file readelf; do
+            command -v "$tool" >/dev/null || { echo "missing tool: $tool"; exit 1; }
+          done
+          echo "all prerequisites present"
 
       - name: Format
         run: cargo fmt --all -- --check
