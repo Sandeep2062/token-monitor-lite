@@ -1766,7 +1766,10 @@ impl DocumentCursor {
         if !metadata.is_file() {
             return Err(invalid("Gemini source is not a file"));
         }
-        let stamp = SourceStamp::new(path, &metadata);
+        // Content-sampled so this matches what `current_stamp` captures. On
+        // Windows an equal-length rewrite can leave every timestamp identical,
+        // so metadata alone would call a replaced document unchanged.
+        let stamp = SourceStamp::with_content(path, &metadata, &mut file);
         if self.stamp.as_ref() == Some(&stamp) {
             return Ok(InputBatch {
                 records: Vec::new(),
@@ -1882,7 +1885,7 @@ impl CompressedJsonlInput {
 
 impl CompressedState {
     fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::new(
@@ -1893,7 +1896,10 @@ impl CompressedState {
         if metadata.len() > MAX_COMPRESSED_BYTES {
             return Err(invalid("compressed source exceeds 256 MiB limit"));
         }
-        let stamp = SourceStamp::new(path, &metadata);
+        // Content-sampled to match `current_stamp`, which `is_current` compares
+        // against; a bare metadata stamp here would never compare equal and every
+        // compressed source would look permanently replaced.
+        let stamp = SourceStamp::with_content(path, &metadata, &mut file);
         let reader = BoundedReader {
             inner: file,
             bytes: 0,
@@ -2049,9 +2055,11 @@ fn read_magic(reader: &mut impl Read) -> io::Result<Option<[u8; 4]>> {
 }
 
 fn current_stamp(path: &Path) -> io::Result<SourceStamp> {
-    let file = File::open(path)?;
+    let mut file = File::open(path)?;
     let metadata = file.metadata()?;
-    Ok(SourceStamp::new(path, &metadata))
+    // Content-sampled, for the same reason as the JSONL cursor: on Windows an
+    // equal-length rewrite can leave every timestamp untouched.
+    Ok(SourceStamp::with_content(path, &metadata, &mut file))
 }
 
 pub(crate) fn is_compressed_source_path(path: &Path) -> bool {

@@ -34,14 +34,40 @@ pub struct FramedBatch {
     pub more_buffered: bool,
 }
 
+/// How many bytes are sampled from each end of a file for the content probe.
+///
+/// Small enough that probing a 16 MiB source costs a rounding error against
+/// reading it, large enough that an in-place rewrite almost always disturbs at
+/// least one sampled region (a rewrite begins at or replaces offset zero, and a
+/// tail rewrite changes the end).
+const CONTENT_PROBE_BYTES: u64 = 8 * 1024;
+
 #[derive(PartialEq, Eq)]
 pub(crate) struct SourceStamp {
     path: PathBuf,
     len: u64,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
+    /// Device and inode, where the platform has them.
+    ///
+    /// Unix only: it is the cheapest possible replacement detector (a rename
+    /// over a path changes the inode), and Windows has no stable equivalent.
     #[cfg(unix)]
     identity: (u64, u64),
+    /// A digest of the first and last [`CONTENT_PROBE_BYTES`] of the file.
+    ///
+    /// This exists because timestamps cannot answer the question on Windows.
+    /// NTFS reports creation time from the directory entry, and a truncate-and-
+    /// rewrite of the same length can complete inside one clock tick, leaving
+    /// `len`, `modified` and `created` all identical. Without a content signal
+    /// such a rewrite is indistinguishable from "nothing changed", so the cursor
+    /// keeps its offset and silently serves the old bytes — the Windows
+    /// acceptance run caught exactly this.
+    ///
+    /// It is a change *detector*, not a security digest, and it is a sample: an
+    /// in-place edit that leaves both ends byte-identical is still undetectable
+    /// here, which is why periodic full reconciliation remains mandatory.
+    fingerprint: Option<u64>,
 }
 
 impl SourceStamp {
@@ -56,7 +82,18 @@ impl SourceStamp {
                 use std::os::unix::fs::MetadataExt;
                 (metadata.dev(), metadata.ino())
             },
+            fingerprint: None,
         }
+    }
+
+    /// Build a stamp that also samples the file's contents.
+    ///
+    /// Used by every cursor that reads a file it already has open. The file's
+    /// position is restored, so callers may probe before seeking for real work.
+    pub(crate) fn with_content(path: &Path, metadata: &Metadata, file: &mut File) -> Self {
+        let mut stamp = Self::new(path, metadata);
+        stamp.fingerprint = sample_fingerprint(file, metadata.len()).ok();
+        stamp
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -75,8 +112,60 @@ impl SourceStamp {
         if self.identity != next.identity {
             return true;
         }
+        // Metadata said "same length, same timestamps". On a platform whose
+        // timestamps are too coarse to prove that a rewrite happened, the sampled
+        // bytes decide.
+        //
+        // Only the equal-length case consults the fingerprint: growth has already
+        // been judged by `len` and is an append, and a fingerprint computed over a
+        // moved tail would otherwise call every append a rewrite.
+        if self.len == next.len
+            && let (Some(old), Some(new)) = (self.fingerprint, next.fingerprint)
+            && old != new
+        {
+            return true;
+        }
         false
     }
+}
+
+/// Digest the first and last [`CONTENT_PROBE_BYTES`] of `file`.
+///
+/// The file's position is left where it was found. Errors are the caller's to
+/// ignore: an unreadable probe means "no opinion", never "unchanged".
+fn sample_fingerprint(file: &mut File, len: u64) -> io::Result<u64> {
+    use std::io::Seek;
+
+    let original = file.stream_position()?;
+    let probe = CONTENT_PROBE_BYTES.min(len);
+    let mut digest = FNV_OFFSET;
+    let mut buffer = vec![0_u8; probe as usize];
+
+    // Head. A zero-length file hashes to the offset basis, which is still a
+    // stable value to compare against a later non-empty read.
+    file.seek(SeekFrom::Start(0))?;
+    let head = file.read(&mut buffer)?;
+    digest = fnv1a(digest, &buffer[..head]);
+
+    // Tail, when it does not simply repeat the head.
+    if len > probe {
+        file.seek(SeekFrom::Start(len - probe))?;
+        let tail = file.read(&mut buffer)?;
+        digest = fnv1a(digest, &buffer[..tail]);
+    }
+
+    file.seek(SeekFrom::Start(original))?;
+    Ok(digest)
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv1a(mut digest: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        digest ^= u64::from(*byte);
+        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    digest
 }
 
 pub struct ReadBatch {
@@ -199,8 +288,9 @@ impl JsonlCursor {
     /// batch. This does not prove unchanged old bytes; full reconciliation is
     /// still required for ambiguous growth and unobservable in-place edits.
     pub(crate) fn is_current(&self, path: &Path) -> io::Result<bool> {
-        let file = File::open(path)?;
-        let stamp = SourceStamp::new(path, &file.metadata()?);
+        let mut file = File::open(path)?;
+        let metadata = file.metadata()?;
+        let stamp = SourceStamp::with_content(path, &metadata, &mut file);
         Ok(self.source.as_ref() == Some(&stamp))
     }
 
@@ -213,7 +303,7 @@ impl JsonlCursor {
                 "source is not a file",
             ));
         }
-        let stamp = SourceStamp::new(path, &metadata);
+        let stamp = SourceStamp::with_content(path, &metadata, &mut file);
         let reset = self
             .source
             .as_ref()

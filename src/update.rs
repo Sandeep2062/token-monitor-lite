@@ -1144,6 +1144,50 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
+    /// macOS never self-installs. The product decision is that the user replaces
+    /// the bundle, so `install_update` must verify the digest and then *report*
+    /// the manual path: not extract, not copy into place, not launch anything.
+    ///
+    /// Named for the platform acceptance script, which greps for it.
+    #[test]
+    fn macos_install_is_manual_after_digest_verification() {
+        let root = temp_root("macos-manual");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let path = root.join("token-monitor-lite-0.2.0-macos-arm64-unsigned.zip");
+        std::fs::write(&path, b"bundle bytes").expect("write");
+        let sidecar =
+            path.with_file_name("token-monitor-lite-0.2.0-macos-arm64-unsigned.zip.sha256");
+
+        // A tampered archive is refused outright, before any user is asked to act.
+        std::fs::write(&sidecar, format!("{}\n", digest(b"different"))).expect("write");
+        assert_eq!(
+            install_update(&path, UpdatePlatform::MacOs),
+            Err(UpdateError::DigestMismatch)
+        );
+
+        // A verified archive is handed back for manual replacement: verified,
+        // then the user's decision.
+        std::fs::write(&sidecar, format!("{}\n", digest(b"bundle bytes"))).expect("write");
+        assert_eq!(
+            install_update(&path, UpdatePlatform::MacOs),
+            Ok(InstallOutcome::Manual(path.clone()))
+        );
+
+        // Nothing was extracted or replaced beside the archive.
+        let siblings: Vec<_> = std::fs::read_dir(&root)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.as_str() != "token-monitor-lite-0.2.0-macos-arm64-unsigned.zip")
+            .filter(|name| !name.ends_with(".sha256"))
+            .collect();
+        assert!(
+            siblings.is_empty(),
+            "manual install must not write beside the archive: {siblings:?}"
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
     #[cfg(windows)]
     #[test]
     fn updates_directory_acl_is_restricted_on_windows() {

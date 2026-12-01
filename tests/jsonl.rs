@@ -71,6 +71,42 @@ fn partial_final_record_is_retained_until_newline_without_replay() {
     assert!(cursor.read_batch(&source.0).unwrap().records.is_empty());
 }
 
+/// The Windows acceptance run failed on the sibling test below: NTFS reports
+/// creation time from the directory entry and a fast truncate-and-rewrite of the
+/// same length can leave `len`, `modified` and `created` all identical, so
+/// metadata alone called the file unchanged and the cursor served stale bytes.
+///
+/// The rewrite here is the same *length* but different content, which is exactly
+/// what timestamps cannot prove. It must reset on every platform, so this is not
+/// `cfg(windows)`: the invariant belongs to the reader, and only its trigger is
+/// Windows-specific.
+#[test]
+fn equal_length_rewrite_with_unchanged_timestamps_still_resets() {
+    let source = Source::new(b"aaaaaaaa\n");
+    let mut cursor = JsonlCursor::default();
+    let first = cursor.read_batch(&source.0).unwrap();
+    assert!(first.reset);
+    assert_eq!(first.records, vec![b"aaaaaaaa".to_vec()]);
+
+    // `fs::write` truncates and rewrites, so the byte count is identical and
+    // only the content differs.
+    let before = fs::metadata(&source.0).unwrap();
+    fs::write(&source.0, b"bbbbbbbb\n").unwrap();
+    let after = fs::metadata(&source.0).unwrap();
+    assert_eq!(
+        before.len(),
+        after.len(),
+        "the rewrite must be equal-length"
+    );
+
+    let replaced = cursor.read_batch(&source.0).unwrap();
+    assert!(
+        replaced.reset,
+        "an equal-length content change must reset the cursor"
+    );
+    assert_eq!(replaced.records, vec![b"bbbbbbbb".to_vec()]);
+}
+
 #[test]
 fn truncation_and_same_size_rewrite_force_new_generation() {
     let source = Source::new(b"original\n");

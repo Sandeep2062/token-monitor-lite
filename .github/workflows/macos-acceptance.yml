@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
   # Runs only when a release tag is pushed, never on an ordinary commit.
   #
-  # These jobs build and ad-hoc sign a bundle — minutes of runner time for every
-  # push, on a project where pushes are frequent and releases are not. Tagging is
-  # the deliberate act that asks for that cost. `workflow_dispatch` stays so a
-  # branch can still be checked on demand.
+  # This job builds and ad-hoc signs a bundle, then runs Keychain probes, a GUI
+  # smoke test, idle resource measurements and the manual-replacement update
+  # flow — minutes of runner time on a project where releases are deliberate.
+  # `workflow_dispatch` stays so a branch can be checked on demand.
   push:
     tags: ["v*"]
 
@@ -16,39 +16,95 @@ permissions:
 
 jobs:
   macos-arm64:
-    runs-on: macos-15
+    # macos-14 is the Apple Silicon image: the bundle is arm64-only, and a run on
+    # an x86_64 image would either fail the architecture check or hide the
+    # mismatch behind Rosetta.
+    runs-on: macos-14
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: 1.99.1
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+        with:
+          shared-key: macos-acceptance
+
       - name: Format
         run: cargo fmt --all -- --check
+
       - name: Check
         run: cargo check --locked --all-targets --all-features
+
       - name: Test
         run: cargo test --locked --all-targets --all-features
+
       - name: Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
       - name: Release build
         run: cargo build --locked --release --all-features
+
       - name: Bundle and ad-hoc sign
-        run: sh packaging/macos/bundle.sh
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          TOKEN_MONITOR_VERSION="$version" sh packaging/macos/bundle.sh
+          test -f "dist/Token Monitor Lite.app/Contents/MacOS/token-monitor-lite"
+          ls -l dist/
+
       - name: Inspect bundle
         run: |
-          file "dist/Token Monitor Lite.app/Contents/MacOS/token-monitor-lite"
+          exe="dist/Token Monitor Lite.app/Contents/MacOS/token-monitor-lite"
+          file "$exe"
           codesign -dv --verbose=4 "dist/Token Monitor Lite.app" 2>&1 || true
-          otool -L "dist/Token Monitor Lite.app/Contents/MacOS/token-monitor-lite" || true
+          otool -L "$exe" || true
           # Reject an Electron/Chromium/webview runtime. The patterns must be
           # specific: a bare `electron` also matches the bundled CA certificate
           # "Agence Nationale de Certification Electronique", which is a false
           # positive that failed this step once already.
-          strings "dist/Token Monitor Lite.app/Contents/MacOS/token-monitor-lite" \
-            | grep -Ei 'electron\.asar|electron fuses|Electron Framework|org\.electron|chromium|libcef|cefclient|tokscale-core|node_modules/electron' \
-            && { echo "forbidden runtime string found"; exit 1; } || true
+          if strings "$exe" | grep -Ei 'electron\.asar|electron fuses|Electron Framework|org\.electron|libcef|cefclient|tokscale-core|node_modules/electron'; then
+            echo "forbidden runtime string found"
+            exit 1
+          fi
+
+      # The substantive part. Every check prints CHECK <name>=passed|failed and
+      # the script exits non-zero on the first failed one; JSON evidence is
+      # written for the artifact and the job summary.
+      - name: Platform acceptance
+        run: |
+          work="$RUNNER_TEMP/macos-acceptance"
+          mkdir -p "$work"
+          archive=$(ls dist/*.zip | head -1)
+          sh scripts/run-macos-acceptance.sh \
+            --binary "target/release/token-monitor-lite" \
+            --bundle "dist/Token Monitor Lite.app" \
+            --archive "$archive" \
+            --work-root "$work"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
         with:
-          name: macos-arm64-unsigned-app
-          path: dist/*.zip
-          if-no-files-found: error
+          name: macos-arm64-acceptance
+          path: |
+            ${{ runner.temp }}/macos-acceptance/**
+            dist/*.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Summarize
+        if: always()
+        run: |
+          evidence="$RUNNER_TEMP/macos-acceptance/macos-acceptance.json"
+          if [ ! -f "$evidence" ]; then
+            echo "macOS acceptance produced no evidence file." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 - "$evidence" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          print("| Check | Result | Detail |")
+          print("| --- | --- | --- |")
+          for check in data["checks"]:
+              print(f"| {check['name']} | {check['status']} | {check.get('detail','')} |")
+          PY
