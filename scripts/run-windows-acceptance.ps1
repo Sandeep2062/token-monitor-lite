@@ -150,12 +150,15 @@ if ($installOk) {
     $aclOk = $false
     $aclDetail = ''
     try {
+        # Force arrays at both levels. Under `Set-StrictMode -Version 2.0` a
+        # pipeline that yields one object is that object, not a collection, so
+        # `.Count` is missing and the check threw instead of reporting.
         $entries = @(Get-TreeAcl -Path $installDir)
-        $broad = $entries | Where-Object {
+        $broad = @($entries | Where-Object {
             $_.type -eq 'Allow' -and
             ($_.identity -match '\\(Everyone|Users|Authenticated Users)$') -and
             ($_.rights -match 'Write|Modify|FullControl')
-        }
+        })
         $aclOk = ($broad.Count -eq 0)
         $aclDetail = ("entries={0} broadWrites={1}" -f $entries.Count, $broad.Count)
         Write-Evidence -Path (Join-Path $WorkRoot 'acl.json') -Value @{
@@ -207,8 +210,16 @@ $credWrite = & cargo test --locked --all-features --test credentials `
     native_adapter_completes_real_store_lifecycle_without_leaking_secret -- --ignored --nocapture 2>&1
 $credWriteText = ($credWrite | Out-String)
 $credWritePassed = ($LASTEXITCODE -eq 0) -and ($credWriteText -match 'credential_lifecycle=')
+if (-not $credWritePassed) {
+    # "failed" alone is not actionable; the stage decides whether this is a real
+    # backend bug or an environment limitation.
+    Write-Host '--- credential lifecycle output ---'
+    Write-Host $credWriteText
+    Write-Host '--- end credential lifecycle output ---'
+}
+$credStage = if ($credWriteText -match 'stage=([a-z-]+)') { $Matches[1] } else { 'no stage' }
 Add-Check -Name 'credential-manager-lifecycle' -Passed $credWritePassed `
-    -Detail $(if ($credWritePassed) { 'write-read-delete' } else { 'failed' })
+    -Detail $(if ($credWritePassed) { 'write-read-delete' } else { "failed at $credStage" })
 Remove-Item Env:\TOKEN_MONITOR_LIVE_CREDENTIAL_WRITE -ErrorAction SilentlyContinue
 
 # --- 5. GUI smoke ------------------------------------------------------------
