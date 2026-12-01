@@ -46,6 +46,8 @@ fn health(
     SourceHealth {
         source_id: SourceId::for_path(format, &PathBuf::from(path)),
         format,
+        client: format.client(),
+        availability: token_monitor_lite::runtime::Availability::Detected,
         status,
         source_generation,
         declined_records: 0,
@@ -89,6 +91,7 @@ fn snapshot(
         .collect::<Vec<_>>();
     Arc::new(MonitorSnapshot {
         generation,
+        watch_policy: token_monitor_lite::watch::WatchPolicy::native(),
         runtime_generation: generation,
         runtime_initialized: true,
         settings_generation: 1,
@@ -130,6 +133,9 @@ fn application_snapshot(
             export_folder: None,
             export_interval_seconds: 60,
             appearance: token_monitor_lite::settings::SettingsValues::default(),
+            hidden_home_modules: Vec::new(),
+            limit_providers: None,
+            provider_settings: token_monitor_lite::config::ProviderLimitsSettings::default(),
             sources: vec![
                 SourceChoice {
                     id: SourceId::from_bytes([1; 16]).as_storage_key(),
@@ -155,7 +161,28 @@ fn application_snapshot(
         },
         notice,
         limits: token_monitor_lite::limits::scheduler::LimitsSnapshot::default(),
+        provider_settings: token_monitor_lite::config::ProviderLimitsSettings::default(),
+        daily_history: Vec::new(),
+        configured_limit_credentials: Default::default(),
+        limit_credential_notice: None,
+        credential_probe_event: None,
     })
+}
+
+/// The same snapshot with persisted daily history, for the Trends speed path.
+fn application_snapshot_with_history(
+    history: Vec<token_monitor_lite::history::DailyRecord>,
+) -> Arc<ApplicationSnapshot> {
+    let mut snapshot = Arc::unwrap_or_clone(application_snapshot(
+        2,
+        1,
+        "UTC",
+        None,
+        None,
+        ImportReportView::default(),
+    ));
+    snapshot.daily_history = history;
+    Arc::new(snapshot)
 }
 
 #[test]
@@ -245,6 +272,7 @@ fn settings_conflict_retains_user_input_with_a_short_redacted_notice() {
         export_folder: None,
         export_interval_seconds: 60,
         appearance: token_monitor_lite::settings::SettingsValues::default(),
+        hidden_home_modules: Vec::new(),
     };
     assert!(controller.accept_application_snapshot(application_snapshot(
         2,
@@ -1291,5 +1319,165 @@ fn every_catalog_client_can_be_toggled_on_and_off() {
             .settings
             .validation_notice
             .is_empty()
+    );
+}
+
+#[test]
+fn limit_credential_entry_is_draft_only_and_follows_the_selected_provider() {
+    let mut controller = UiController::new();
+    assert!(controller.accept_application_snapshot(application_snapshot(
+        1,
+        7,
+        "UTC",
+        None,
+        None,
+        ImportReportView::default(),
+    )));
+    let settings = controller.presentation().settings;
+    let ids = settings
+        .limit_providers
+        .iter()
+        .map(|row| row.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        [
+            "opencode",
+            "cursor",
+            "antigravity",
+            "cline",
+            "factory",
+            "kimi",
+            "grok",
+            "copilot",
+            "mimo",
+            "zai",
+            "zaiteam",
+            "deepseek",
+            "minimax",
+            "mistral",
+            "openrouter",
+            "volcengine",
+            "stepfun",
+            "workbuddy",
+            "hark",
+            "zed",
+            "commandcode",
+            "muse",
+            "qoder",
+            "devin",
+            "typesafe",
+            "ollama",
+            "trae",
+            "alibaba",
+            "notion",
+            "manus",
+            "opendesign",
+            "thirdparty",
+        ]
+    );
+    assert_eq!(settings.selected_limit_provider, "zai");
+    assert!(
+        settings
+            .limit_credential_fields
+            .iter()
+            .all(|field| field.draft_value.is_empty())
+    );
+    assert!(!settings.limit_credential_save_enabled);
+    assert!(!settings.limit_credential_clear_enabled);
+
+    // A non-secret setting change alone makes Save available.
+    controller.set_limit_setting("zaiApiRegion", "bigmodel-cn");
+    assert!(
+        controller
+            .presentation()
+            .settings
+            .limit_credential_save_enabled
+    );
+
+    controller.select_limit_provider("volcengine");
+    let settings = controller.presentation().settings;
+    assert_eq!(settings.selected_limit_provider, "volcengine");
+    assert_eq!(settings.limit_credential_fields.len(), 5);
+    assert!(
+        settings
+            .limit_credential_fields
+            .iter()
+            .all(|field| field.secret && field.draft_value.is_empty())
+    );
+    assert!(settings.limit_setting_options.is_empty());
+    assert_eq!(settings.volcengine_region_draft, "cn-beijing");
+    assert_eq!(settings.volcengine_agent_region_draft, "cn-beijing");
+}
+
+#[test]
+fn trends_report_generation_speed_from_persisted_timed_counters() {
+    use token_monitor_lite::accounting::TokenCounts as Counts;
+    use token_monitor_lite::history::daily::{DailyRecord, DayState, Provenance, TimedCounts};
+    let day = |value: &str| {
+        chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .expect("test date")
+            .and_hms_opt(12, 0, 0)
+            .expect("test time")
+            .and_utc()
+            .timestamp_millis()
+    };
+    let mut controller = UiController::new();
+    controller.set_clock_ms(day("2026-11-13"));
+    controller.accept_snapshot(snapshot(
+        1,
+        Counts::default(),
+        vec![session(
+            "claude",
+            "today",
+            "opus",
+            day("2026-11-13"),
+            Counts {
+                output: 900,
+                ..Counts::default()
+            },
+        )],
+        Vec::new(),
+        WatchStatus::Available,
+    ));
+    // No persisted history yet: the speed is explicitly absent, never "0 tok/s".
+    let without = controller.presentation().trends;
+    assert!(
+        without.speed.contains("no timed output"),
+        "an unmeasured window must say so, got {:?}",
+        without.speed
+    );
+
+    // Now give the snapshot persisted timed counters: 1000 output over 10 s.
+    let mut history = Vec::new();
+    for (offset, output) in [(0_i64, 900_u64), (1, 100)] {
+        let date = chrono::NaiveDate::parse_from_str("2026-11-13", "%Y-%m-%d")
+            .expect("date")
+            .checked_sub_days(chrono::Days::new(offset as u64))
+            .expect("day")
+            .format("%Y-%m-%d")
+            .to_string();
+        history.push(DailyRecord {
+            day: date,
+            client: "claude".to_owned(),
+            model: "opus".to_owned(),
+            tokens: Counts {
+                output,
+                ..Counts::default()
+            },
+            state: DayState::Observed,
+            timed: TimedCounts {
+                output,
+                duration_ms: 5_000,
+            },
+            provenance: Provenance::Live,
+        });
+    }
+    controller.accept_application_snapshot(application_snapshot_with_history(history));
+    let trends = controller.presentation().trends;
+    assert!(
+        trends.speed.contains("100 tok/s"),
+        "1000 output over 10 s is 100 tok/s, got {:?}",
+        trends.speed
     );
 }

@@ -4824,6 +4824,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "chrono-tz",
+ "dbus",
  "keyring",
  "notify",
  "rfd",
@@ -4838,6 +4839,8 @@ dependencies = [
  "thiserror 2.0.20",
  "tracing",
  "ureq",
+ "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]

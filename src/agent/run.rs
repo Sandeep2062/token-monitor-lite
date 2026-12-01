@@ -175,6 +175,7 @@ mod tests {
             timezone: Some("Invalid/Zone".to_owned()),
             store: None,
             json: false,
+            probe_live: None,
         };
         assert!(matches!(
             resolve_timezone(&config),
@@ -192,6 +193,7 @@ mod tests {
             timezone: None,
             store: None,
             json: false,
+            probe_live: None,
         };
         let zone = resolve_timezone(&config).expect("zone");
         assert_eq!(zone.name(), "UTC");

@@ -10,22 +10,29 @@ mod e2e_tests;
 
 pub mod bridge;
 pub mod collector;
+pub mod history;
+pub mod live_probe;
 pub mod provider;
 pub mod providers;
 pub mod reset_boundary;
 pub mod retry;
 pub mod runtime;
 pub mod scheduler;
+pub mod seeding;
 pub mod status;
 pub mod store;
 pub mod transport;
 pub mod window;
 
-pub use provider::{LimitSource, LimitsProvider};
+pub use history::{
+    Alert, AlertKind, AlertSettings, AlertState, HistoryStore, Notifier, SilentNotifier,
+};
+pub use provider::{LimitSource, LimitsProvider, ProviderBalance};
 pub use runtime::{LimitsRuntime, ProbeDeadline, QueuedProbe, RuntimeSnapshot, Trigger};
+pub use scheduler::RefreshMode;
 pub use status::LimitStatus;
 pub use store::{Attempt, AttemptEffect, Retention};
-pub use window::{Window, WindowKind, WindowMetric};
+pub use window::{BoundaryKind, Window, WindowKind, WindowMetric};
 
 use serde::{Deserialize, Serialize};
 
@@ -54,10 +61,13 @@ impl LimitsSummary {
     }
 
     /// Providers that reported usable quota.
+    ///
+    /// An `unverified` reading carries real quota from a lane nobody has
+    /// corroborated, so it is usable here; the row's own status still says so.
     pub fn ok(&self) -> Vec<&LimitsProvider> {
         self.providers
             .iter()
-            .filter(|row| row.status.is_ok())
+            .filter(|row| row.status.carries_quota())
             .collect()
     }
 

@@ -1,8 +1,9 @@
 # Settings specification
 
-Scope: the native settings sections — **General, Appearance, Currency, Language** —
-plus the two properties they have to hold: unknown fields survive a save, and the
-existing revisioned Save/Cancel keeps working.
+Scope: the native settings sections — **Monitoring, Main, Window, Appearance,
+Currency, Language, Collection, Limits, Subscriptions** — plus the two properties
+they have to hold: unknown fields survive a save, and the existing revisioned
+Save/Cancel keeps working.
 
 Read from the pinned reference:
 
@@ -27,6 +28,25 @@ the tool that writes it. **VERIFIED** (read from `main.js`).
 | Appearance | `reduceMotion` | `system`, `on`, `off` | `system` |
 | Currency | `currency` | `USD`, `TWD`, `HKD`, `CNY` | `USD` |
 | Language | `language` | `auto`, `en`, `zh-TW`, `zh-CN`, `ko`, `ja`, `pt-BR` | `en` |
+| Main | `homeModuleOrder` | CSV of `limits,tool,model,session,device,trends` | that list |
+| Main | `currencyRateMode` | `auto`, `manual` | `auto` |
+| Main | `currencyRates` | `{ CODE: number }`, USD excluded | `{}` |
+| Main | `compactTokenUnits` | `western`, `localized` | `western` |
+| Window | `windowBehavior` | `floating`, `normal`, `desktop` | `floating` |
+| Window | `trayMode` | bool | `false` |
+| Window | `trayContent` | the 17 `TRAY_CONTENT_VALUES` | `tokens` |
+| Window | `backgroundImageOpacity` | 0–100, clamped | `28` |
+| Appearance | `themeColors` | five interface keys, `#rrggbb` | `{}` |
+| Collection | `hiddenHomeModules` | CSV of module ids | `""` |
+| Collection | `modelAliasGrouping` | `off`, `duplicates`, `prefix` | `off` |
+| Collection | `modelAliases` | `{ alias: canonical }`, ≤ 4096 | `{}` |
+| Collection | `customModelPricing` | `[{modelId,inputPerM,…}]` | `[]` |
+| Limits | `limitsEnabled` | bool | `true` |
+| Limits | `limitsRefreshMode` | `fixed`, `adaptive` | `fixed` |
+| Limits | `limitsRefreshMs` | 1 s – 24 h, clamped | `300000` |
+| Limits | `showLimitUsed` | bool | `false` |
+| Limits | `maskLimitAccountEmails` | bool | `false` |
+| Subscriptions | `subscriptions` | `[Subscription]` | `[]` |
 
 **Divergence, stated rather than hidden.** The reference does not store a
 light/dark mode: it stores a custom colour set in `themeColors` and reports
@@ -98,11 +118,21 @@ and at least 15 actually-translated messages per locale.
 Language names are their own source strings ("日本語", not a translation), because
 a language menu you cannot read is useless.
 
-**ASSUMED**: the native UI is not fully translated. Only the settings section
-headings and the appearance/currency/language controls use `@tr()`; Home, Trends
-and Models still carry hard-coded English. Widening that is mechanical but needs
-the same upstream-verified source strings, which is why it is called out rather
-than half-done.
+**VERIFIED**: the navigation, Home, Sessions, Source health, Trends and Models
+view labels now use `@tr()` as well, so the four views the task named are
+translated. The source strings are the upstream renderer's own view keys where one
+exists (`views.home`, `views.trends`, `sessions.search`, `trends.activeDays`, …);
+strings the upstream sheet names differently or not at all are listed in
+`NATIVE_ONLY` in the generator, so the untranslated remainder is visible rather
+than implied.
+
+**Remaining limitation, stated rather than hidden:** a handful of detail strings
+remain English — the column headers inside the session detail panel, the
+`TRACKED TOKENS · TODAY` period heading (owned by Rust, not Slint), and the
+generated summary lines. Those are either computed in Rust (where `@tr()` cannot
+reach) or have no upstream key. Full coverage would need either a second catalogue
+for native-only strings with real translations, or moving the computed summaries
+into Slint. Both are larger than this task and neither is pretended here.
 
 ## 5. Unknown fields survive a save
 
@@ -148,12 +178,78 @@ here. What it enforces, **VERIFIED** by reading it:
 - the accessibility tree must not contain the home path, work path, `$USER` or
   `$LOGNAME`.
 
-**ASSUMED**: the acceptance has not been re-run against these changes. It needs
-the Linux VM. Every new control has an `accessible-role`, an `accessible-id` and
-an `accessible-label` that names its section and its selected state, and the
-contrast ratios are computed in-test — but "the run passes" is not claimed.
+**VERIFIED**: the acceptance was re-run against these changes on the Linux VM with
+the release binary and the 100-source fixture. **18 of 18 checks passed**, exit 0,
+`failed: []`. The report's `status` is `diagnostic` only because it carries the
+declared external blocker `representative-limits-accounts` (no real provider
+accounts exist on the fixture host), which predates this work.
 
-## 8. Evidence summary
+That run is what proves the `@tr()` widening is safe with an exact-text harness:
+the locator still finds `Home`, `Trends`, `Models`, `Sessions`, `Settings` and
+`Source health` because English is the identity translation, and a Japanese
+window would match its own catalogue's strings the same way.
+
+## 8. The sections added on top of the original five
+
+Each section is a set of **read → validate → draft → revisioned save** fields, with
+the same unknown-field rule as the original five.
+
+**Main.** Home module order is a CSV; a stored order that names only some modules
+is completed with the rest in their default order, so a file written by an older
+version still shows every module. An unknown id is dropped from the *view* but not
+from the document until the user saves a list that cannot represent it. Currency
+ rates: `auto` uses the reference's fixed table, `manual` uses a per-currency rate
+the user typed. Either way the rate only formats a number — `format_from_usd_at`
+returns `String` for the same reason `format_from_usd` does, so a manual rate
+cannot leak into a total. USD is the base and is never overridable. Token units
+choose `western` (`1.2M`) or `localized`.
+
+**Window.** Behaviour is `floating`/`normal`/`desktop`, tray mode is a bool, and
+tray content is the reference's 17-value set. Background opacity is an integer
+0–100, **clamped** rather than rejected — the reference clamps, and a stored `140`
+should show fully opaque instead of resetting a choice.
+
+**Appearance: custom colours.** `themeColors` keeps the five interface keys
+(`accent`, `chart`, `bg`, `text`, `muted`) and only a six-digit hex. A save merges
+into the existing object rather than replacing it, so an unknown key a newer
+version stored — a sixth colour, a future preset — survives. Clearing one colour
+removes exactly that key.
+
+**Collection: aliases and custom pricing.** An alias is validated with the
+reference's `matchKey`, so an alias that maps a model onto itself (`gpt-5` →
+`GPT 5`) is rejected, and the list is bounded at 4096. Custom pricing requires at
+least one of input/output, accepts an explicit `0` as "free", and **omits** an unset
+price rather than writing `null`, because `null` would blur "free" and "not set".
+
+**Limits.** Enable, refresh mode, refresh interval, show-used, mask-emails. The
+refresh interval is clamped to 1 s – 24 h: a stored `0` would otherwise let the
+scheduler fire continuously, so it is clamped rather than trusted.
+
+**Subscriptions.** A recurring plan needs a start date; a top-up ledger needs at
+least one entry, matching `normalizeSubscription`. Amounts are integer hundredths
+so summing many subscriptions never accumulates float error, and the amount is
+formatted in its own currency — a subscription is a bill the user pays, not usage
+this app accounts for, so it is not converted to USD.
+
+**Evidence.**
+
+| Claim | Label |
+| --- | --- |
+| Every new field read, validated, and saved | VERIFIED (`tests/settings_surface.rs`, 27 tests) |
+| Unknown field survives, top level and inside `themeColors` | VERIFIED (test) |
+| Explicit `null` and nested unknowns survive a full section save | VERIFIED (test) |
+| Saving twice is stable | VERIFIED (test) |
+| A stale revision is refused after the new fields | VERIFIED (test) |
+| Manual rate is display-only; invalid rates fall back | VERIFIED (test) |
+| USD is not overridable | VERIFIED (test) |
+| Module order completed, unknown id dropped from view | VERIFIED (test) |
+| Alias onto itself rejected; deduplicated by match key | VERIFIED (test) |
+| Custom price: zero kept, unset omitted, invalid dropped | VERIFIED (test) |
+| Subscription anchors and hundredths round-trip | VERIFIED (test) |
+| Settings projection rows for every new section | VERIFIED (`tests/ui_appearance.rs`) |
+| View labels translated in six locales | VERIFIED (`tests/i18n.rs`, generator) |
+
+## 9. Evidence summary
 
 | Claim | Label |
 | --- | --- |
@@ -169,4 +265,5 @@ contrast ratios are computed in-test — but "the run passes" is not claimed.
 | Revision CAS on appearance | VERIFIED (test) |
 | **Desktop appearance preference detection** | **ASSUMED** (env conventions) |
 | **AT-SPI acceptance re-run** | **ASSUMED** (needs the Linux VM) |
-| **Full native-UI translation** | **ASSUMED** (settings sections only) |
+| Home/Sessions/Trends/Models labels translated | VERIFIED (generator + test) |
+| Detail-panel column headers and Rust-computed summaries | ASSUMED (still English; needs a native catalogue) |

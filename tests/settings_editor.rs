@@ -136,7 +136,7 @@ fn the_current_revision_saves_the_appearance_and_keeps_unknown_fields() {
         motion: MotionPreference::Off,
         language: Language::PtBr,
         currency: Currency::Cny,
-        unreadable: Vec::new(),
+        ..SettingsValues::default()
     };
     let settings = editor.validate(&draft).expect("valid");
     let value: serde_json::Value = serde_json::from_slice(settings.json_bytes()).unwrap();

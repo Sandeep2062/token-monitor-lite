@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -31,6 +31,10 @@ impl Tree {
     }
 
     fn paths(&self) -> HostPaths {
+        self.paths_with_clients(&["claude"])
+    }
+
+    fn paths_with_clients(&self, clients: &[&str]) -> HostPaths {
         HostPaths {
             platform: HostPlatform::Linux,
             home: self.0.clone(),
@@ -41,7 +45,7 @@ impl Tree {
             xdg_state_home: None,
             legacy_shared_override: Some(self.0.join("legacy-shared")),
             native_data_override: Some(self.0.join("native-private")),
-            enabled_clients: BTreeSet::from(["claude".to_owned()]),
+            enabled_clients: clients.iter().map(|client| (*client).to_owned()).collect(),
             env_paths: BTreeMap::new(),
         }
     }
@@ -54,6 +58,20 @@ impl Tree {
         fs::write(
             &path,
             br#"{"type":"assistant","sessionId":"private-session","timestamp":"2026-11-09T10:00:00Z","message":{"id":"response-a","model":"claude","usage":{"input_tokens":7}}}
+"#,
+        )
+        .unwrap();
+        path
+    }
+
+    fn codex_source(&self) -> PathBuf {
+        let path = self.0.join(".codex/sessions/2026/codex-a.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            br#"{"type":"session_meta","payload":{"id":"codex-a","model_provider":"openai","source":"cli"}}
+{"type":"turn_context","timestamp":"2026-11-09T10:00:00Z","payload":{"model":"gpt-5"}}
+{"type":"event_msg","timestamp":"2026-11-09T10:00:01Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":2},"total_token_usage":{"input_tokens":2}}}}
 "#,
         )
         .unwrap();
@@ -215,7 +233,7 @@ fn draft_cancel_and_save_keep_committed_state_separate() {
     assert!(application.snapshot().unwrap().draft.is_none());
 
     application
-        .submit(ApplicationCommand::SaveSettings(draft))
+        .submit(ApplicationCommand::SaveSettings(Box::new(draft)))
         .unwrap();
     let saved = wait_for(&application, |snapshot| snapshot.settings.revision == 1);
     assert_eq!(saved.settings.enabled_clients, ["claude"]);
@@ -236,11 +254,11 @@ fn stale_save_cannot_overwrite_and_preserves_user_input_with_conflict_notice() {
     let mut stale = first.clone();
     stale.timezone = "America/Los_Angeles".to_owned();
     application
-        .submit(ApplicationCommand::SaveSettings(first))
+        .submit(ApplicationCommand::SaveSettings(Box::new(first)))
         .unwrap();
     wait_for(&application, |snapshot| snapshot.settings.revision == 1);
     application
-        .submit(ApplicationCommand::SaveSettings(stale.clone()))
+        .submit(ApplicationCommand::SaveSettings(Box::new(stale.clone())))
         .unwrap();
     let conflict = wait_for(&application, |snapshot| {
         snapshot.notice == Some(ApplicationNotice::Conflict)
@@ -268,7 +286,7 @@ fn close_to_tray_persists_and_a_stale_draft_cannot_flip_it_back() {
     let mut enabling = initial.settings.open_draft();
     enabling.close_to_tray = true;
     application
-        .submit(ApplicationCommand::SaveSettings(enabling.clone()))
+        .submit(ApplicationCommand::SaveSettings(Box::new(enabling.clone())))
         .unwrap();
     let saved = wait_for(&application, |snapshot| snapshot.settings.revision == 1);
     assert!(saved.settings.close_to_tray);
@@ -278,7 +296,9 @@ fn close_to_tray_persists_and_a_stale_draft_cannot_flip_it_back() {
     let mut flipping_back = enabling;
     flipping_back.close_to_tray = false;
     application
-        .submit(ApplicationCommand::SaveSettings(flipping_back.clone()))
+        .submit(ApplicationCommand::SaveSettings(Box::new(
+            flipping_back.clone(),
+        )))
         .unwrap();
     let conflict = wait_for(&application, |snapshot| {
         snapshot.notice == Some(ApplicationNotice::Conflict)
@@ -300,7 +320,7 @@ fn invalid_save_retains_draft_without_writing_or_starting_a_monitor() {
     let mut invalid = application.snapshot().unwrap().settings.open_draft();
     invalid.selected_source_ids = vec!["missing-source".to_owned()];
     application
-        .submit(ApplicationCommand::SaveSettings(invalid.clone()))
+        .submit(ApplicationCommand::SaveSettings(Box::new(invalid.clone())))
         .unwrap();
     let rejected = wait_for(&application, |snapshot| {
         matches!(snapshot.notice, Some(ApplicationNotice::InvalidSettings(_)))
@@ -325,7 +345,7 @@ fn accepted_source_selection_starts_monitor_and_deselection_stops_it() {
     selected.enabled_clients = vec!["claude".to_owned()];
     selected.selected_source_ids = vec![initial.settings.sources[0].id.clone()];
     application
-        .submit(ApplicationCommand::SaveSettings(selected))
+        .submit(ApplicationCommand::SaveSettings(Box::new(selected)))
         .unwrap();
     let monitoring = wait_for(&application, |snapshot| {
         snapshot
@@ -363,7 +383,7 @@ fn accepted_source_selection_starts_monitor_and_deselection_stops_it() {
     let mut deselected = corrected.settings.open_draft();
     deselected.selected_source_ids.clear();
     application
-        .submit(ApplicationCommand::SaveSettings(deselected))
+        .submit(ApplicationCommand::SaveSettings(Box::new(deselected)))
         .unwrap();
     let unavailable = wait_for(&application, |snapshot| {
         snapshot.settings.revision == 2
@@ -387,7 +407,7 @@ fn restart_publishes_retained_runtime_when_selected_source_is_unavailable() {
     selected.enabled_clients = vec!["claude".to_owned()];
     selected.selected_source_ids = vec![initial.settings.sources[0].id.clone()];
     application
-        .submit(ApplicationCommand::SaveSettings(selected))
+        .submit(ApplicationCommand::SaveSettings(Box::new(selected)))
         .unwrap();
     let committed = wait_for(&application, |snapshot| {
         snapshot
@@ -425,7 +445,7 @@ fn failed_runtime_storage_keeps_the_last_committed_application_monitor() {
     selected.enabled_clients = vec!["claude".to_owned()];
     selected.selected_source_ids = vec![initial.settings.sources[0].id.clone()];
     application
-        .submit(ApplicationCommand::SaveSettings(selected))
+        .submit(ApplicationCommand::SaveSettings(Box::new(selected)))
         .unwrap();
     let committed = wait_for(&application, |snapshot| {
         snapshot
@@ -473,7 +493,7 @@ fn bootstrap_handles_first_run_restart_and_credential_free_migration_once() {
     draft.enabled_clients = vec!["claude".to_owned()];
     draft.timezone = "America/New_York".to_owned();
     application
-        .submit(ApplicationCommand::SaveSettings(draft))
+        .submit(ApplicationCommand::SaveSettings(Box::new(draft)))
         .unwrap();
     wait_for(&application, |snapshot| snapshot.settings.revision == 1);
     application.shutdown().unwrap();
@@ -606,7 +626,7 @@ fn cas_and_storage_failures_retain_the_last_good_application_snapshot() {
         )
         .unwrap();
     application
-        .submit(ApplicationCommand::SaveSettings(stale.clone()))
+        .submit(ApplicationCommand::SaveSettings(Box::new(stale.clone())))
         .unwrap();
     let conflict = wait_for(&application, |snapshot| {
         snapshot.notice == Some(ApplicationNotice::Conflict) && snapshot.settings.revision == 1
@@ -621,20 +641,173 @@ fn cas_and_storage_failures_retain_the_last_good_application_snapshot() {
     let mut first = application.snapshot().unwrap().settings.open_draft();
     first.timezone = "America/New_York".to_owned();
     application
-        .submit(ApplicationCommand::SaveSettings(first))
+        .submit(ApplicationCommand::SaveSettings(Box::new(first)))
         .unwrap();
     let last_good = wait_for(&application, |snapshot| snapshot.settings.revision == 1);
     store.shutdown().unwrap();
     let mut failed = last_good.settings.open_draft();
     failed.timezone = "America/Chicago".to_owned();
     application
-        .submit(ApplicationCommand::SaveSettings(failed.clone()))
+        .submit(ApplicationCommand::SaveSettings(Box::new(failed.clone())))
         .unwrap();
     let retained = wait_for(&application, |snapshot| {
         snapshot.notice == Some(ApplicationNotice::StorageUnavailable)
     });
     assert_eq!(retained.settings, last_good.settings);
     assert_eq!(retained.draft, Some(failed));
+    application.shutdown().unwrap();
+}
+
+#[test]
+fn fresh_install_seeds_only_detected_limit_providers() {
+    let tree = Tree::new();
+    tree.codex_source();
+    tree.claude_source();
+    let application =
+        ApplicationService::bootstrap(tree.paths_with_clients(&["codex", "claude"])).unwrap();
+    let snapshot = application.snapshot().unwrap();
+    // Both providers were detected locally, so both are seeded. The upstream
+    // catalog order is claude then codex regardless of discovery order.
+    assert_eq!(
+        snapshot.settings.limit_providers,
+        Some(vec!["claude".to_owned(), "codex".to_owned()])
+    );
+    assert_eq!(snapshot.settings.revision, 1);
+
+    // Filtering keeps only the seeded set out of everything this build
+    // registers, even when the build registered more providers.
+    let active = token_monitor_lite::limits::seeding::active_limit_providers(
+        snapshot.settings.limit_providers.as_deref(),
+        &["claude", "codex", "opencode"],
+    );
+    assert_eq!(active, ["claude", "codex"]);
+    application.shutdown().unwrap();
+}
+
+#[test]
+fn fresh_install_without_a_detected_source_seeds_nothing() {
+    let tree = Tree::new();
+    let application = ApplicationService::bootstrap(tree.paths()).unwrap();
+    let snapshot = application.snapshot().unwrap();
+    assert_eq!(snapshot.settings.revision, 0);
+    assert_eq!(snapshot.settings.limit_providers, None);
+    application.shutdown().unwrap();
+}
+
+#[test]
+fn bootstrap_never_overwrites_an_existing_limit_provider_selection() {
+    for existing in [
+        r#"{"clients":"claude","limitProviders":""}"#,
+        r#"{"clients":"claude","limitProviders":"codex"}"#,
+    ] {
+        let tree = Tree::new();
+        tree.claude_source();
+        let discovery = discover(&tree.paths_with_clients(&["claude"])).unwrap();
+        let (store, _) = StoreHandle::open(discovery.native).unwrap();
+        store
+            .save_settings(
+                0,
+                NativeSettings::from_json_bytes(existing.as_bytes()).unwrap(),
+            )
+            .unwrap();
+        store.shutdown().unwrap();
+
+        let application =
+            ApplicationService::bootstrap(tree.paths_with_clients(&["claude"])).unwrap();
+        let snapshot = application.snapshot().unwrap();
+        let expected = if existing.contains(r#""limitProviders":"""#) {
+            Some(Vec::new())
+        } else {
+            Some(vec!["codex".to_owned()])
+        };
+        assert_eq!(snapshot.settings.limit_providers, expected);
+        assert_eq!(snapshot.settings.revision, 1);
+        application.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn an_invalid_mistral_cookie_is_refused_before_the_keyring_is_touched() {
+    // Refusal happens in the normalizer, before any `CredentialService` write,
+    // so this asserts the guard without depending on a live keyring backend.
+    let tree = Tree::new();
+    let discovery = discover(&tree.paths()).unwrap();
+    let (store, _) = StoreHandle::open(discovery.native.clone()).unwrap();
+    let application = ApplicationService::start(discovery, store.clone()).unwrap();
+
+    application
+        .submit(ApplicationCommand::SaveProviderCredentials {
+            provider: "mistral".to_owned(),
+            entries: vec![token_monitor_lite::application::ProviderCredentialEntry {
+                logical_id: "providers/mistral/cookie".to_owned(),
+                value: Some(
+                    token_monitor_lite::credentials::CredentialMaterial::from_secret_bytes(
+                        b"not a cookie".to_vec(),
+                    )
+                    .unwrap(),
+                ),
+            }],
+            settings: None,
+        })
+        .unwrap();
+    let refused = wait_for(&application, |snapshot| {
+        snapshot.limit_credential_notice.is_some()
+    });
+    assert_eq!(
+        refused.limit_credential_notice.as_deref(),
+        Some("Enter a valid Mistral cookie with an ory_session_ value.")
+    );
+    assert!(
+        !refused
+            .configured_limit_credentials
+            .contains("providers/mistral/cookie")
+    );
+    assert!(refused.credential_probe_event.is_none());
+    application.shutdown().unwrap();
+}
+
+#[test]
+fn saving_provider_settings_with_no_credentials_preserves_unknown_json_keys() {
+    // No entries and a settings patch: the write path never reads or writes the
+    // keyring, so this exercises persistence alone.
+    let tree = Tree::new();
+    let discovery = discover(&tree.paths()).unwrap();
+    let (store, _) = StoreHandle::open(discovery.native.clone()).unwrap();
+    store
+        .save_settings(
+            0,
+            NativeSettings::from_json_bytes(
+                br#"{"future":{"enabled":true,"value":null},"pluginState":[1,2]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let application = ApplicationService::start(discovery, store.clone()).unwrap();
+
+    let patch = token_monitor_lite::config::ProviderLimitsSettings {
+        zai_api_region: "bigmodel-cn".to_owned(),
+        ..token_monitor_lite::config::ProviderLimitsSettings::default()
+    };
+    application
+        .submit(ApplicationCommand::SaveProviderCredentials {
+            provider: "zai".to_owned(),
+            entries: Vec::new(),
+            settings: Some(patch.clone()),
+        })
+        .unwrap();
+    let saved = wait_for(&application, |snapshot| snapshot.provider_settings == patch);
+    assert_eq!(saved.provider_settings.zai_api_region, "bigmodel-cn");
+    assert_eq!(saved.provider_settings.volcengine_region, "cn-beijing");
+
+    let stored = store.snapshot().unwrap();
+    let value: serde_json::Value =
+        serde_json::from_slice(stored.settings.as_ref().unwrap().json_bytes()).unwrap();
+    assert_eq!(value["zaiApiRegion"], "bigmodel-cn");
+    assert_eq!(
+        value["future"],
+        serde_json::json!({"enabled": true, "value": null})
+    );
+    assert_eq!(value["pluginState"], serde_json::json!([1, 2]));
     application.shutdown().unwrap();
 }
 

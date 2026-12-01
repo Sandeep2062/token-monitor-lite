@@ -42,6 +42,7 @@ use crate::parsers::{
     pi::PiReader,
     prime_agent::PrimeAgentReader,
     proma::PromaReader,
+    qoder::QoderReader,
     qodercn::QodercnReader,
     qwen::QwenReader,
     reasonix::ReasonixReader,
@@ -99,6 +100,7 @@ pub enum SourceFormat {
     CatpawSqlite,
     BbSqlite,
     CherrystudioSqlite,
+    QoderJsonl,
     QodercnJsonl,
     QodercnSqlite,
     DshJsonl,
@@ -170,6 +172,7 @@ impl SourceFormat {
             Self::CatpawSqlite => "catpaw",
             Self::BbSqlite => "bb",
             Self::CherrystudioSqlite => "cherrystudio",
+            Self::QoderJsonl => "qoder",
             Self::QodercnJsonl | Self::QodercnSqlite => "qodercn",
             Self::DshJsonl => "dsh",
             Self::LmstudioLog => "lmstudio",
@@ -237,6 +240,7 @@ impl SourceFormat {
             Self::CatpawSqlite => "catpaw-sqlite",
             Self::BbSqlite => "bb-sqlite",
             Self::CherrystudioSqlite => "cherrystudio-sqlite",
+            Self::QoderJsonl => "qoder-jsonl",
             Self::QodercnJsonl => "qodercn-jsonl",
             Self::QodercnSqlite => "qodercn-sqlite",
             Self::DshJsonl => "dsh-jsonl",
@@ -313,6 +317,7 @@ impl SourceFormat {
             "catpaw-sqlite" => Some(Self::CatpawSqlite),
             "bb-sqlite" => Some(Self::BbSqlite),
             "cherrystudio-sqlite" => Some(Self::CherrystudioSqlite),
+            "qoder-jsonl" => Some(Self::QoderJsonl),
             "qodercn-jsonl" => Some(Self::QodercnJsonl),
             "qodercn-sqlite" => Some(Self::QodercnSqlite),
             "dsh-jsonl" => Some(Self::DshJsonl),
@@ -579,6 +584,7 @@ enum ResponseReader {
     Mcode(Box<McodeReader>),
     OpenClaw(Box<OpenClawReader>),
     Zcode(Box<ZcodeReader>),
+    Qoder(Box<QoderReader>),
     Qodercn(Box<QodercnReader>),
     Dsh(Box<DshReader>),
     TaskLog(Box<RooCodeReader>),
@@ -629,6 +635,7 @@ impl ResponseReader {
             Self::Mcode(reader) => reader.ingest(record),
             Self::OpenClaw(reader) => reader.ingest(record),
             Self::Zcode(reader) => reader.ingest(record),
+            Self::Qoder(reader) => reader.ingest(record),
             Self::Qodercn(reader) => reader.ingest_record(record),
             Self::Dsh(reader) => reader.ingest(record),
             Self::TaskLog(reader) => reader.ingest(record),
@@ -682,6 +689,7 @@ impl ResponseReader {
             Self::Mcode(reader) => reader.snapshot(),
             Self::OpenClaw(reader) => reader.snapshot(),
             Self::Zcode(reader) => reader.snapshot(),
+            Self::Qoder(reader) => reader.snapshot(),
             Self::Qodercn(reader) => reader.snapshot(),
             Self::Dsh(reader) => reader.snapshot(),
         }
@@ -726,6 +734,7 @@ impl ResponseReader {
             | Self::Mcode(_)
             | Self::OpenClaw(_)
             | Self::Zcode(_)
+            | Self::Qoder(_)
             | Self::Qodercn(_)
             | Self::Lmstudio(_)
             | Self::Fx(_)
@@ -809,6 +818,7 @@ impl ResponseReader {
             Self::Mcode(reader) => reader.has_supported_usage(),
             Self::OpenClaw(reader) => reader.has_supported_usage(),
             Self::Zcode(reader) => reader.has_supported_usage(),
+            Self::Qoder(reader) => reader.has_supported_usage(),
             Self::Qodercn(reader) => reader.has_supported_usage(),
             Self::Dsh(reader) => reader.has_supported_usage(),
         }
@@ -1387,6 +1397,18 @@ impl SourceReader {
                 let fallback = self.input.source_path().and_then(file_mtime_ms);
                 ResponseReader::Zcode(Box::new(
                     ZcodeReader::new(&self.key.session).with_fallback_timestamp(fallback),
+                ))
+            }
+            SourceFormat::QoderJsonl => {
+                let fallback = self.input.source_path().and_then(file_mtime_ms);
+                let source = self
+                    .input
+                    .source_path()
+                    .and_then(|path| path.file_stem())
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("unknown");
+                ResponseReader::Qoder(Box::new(
+                    QoderReader::new(source).with_fallback_timestamp(fallback),
                 ))
             }
             SourceFormat::QodercnJsonl => {

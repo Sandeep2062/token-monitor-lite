@@ -30,6 +30,38 @@ where
     }
 }
 
+/// How the probe cadence is chosen, from the reference's `limitsRefreshMode`.
+///
+/// `Fixed` probes every `limitsRefreshMs`. `Adaptive` keeps the same backstop but
+/// may probe sooner when a window is being consumed fast — the scheduler owns that
+/// decision, so this type only records which policy the user chose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RefreshMode {
+    #[default]
+    Fixed,
+    Adaptive,
+}
+
+impl RefreshMode {
+    pub const ALL: [Self; 2] = [Self::Fixed, Self::Adaptive];
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Adaptive => "adaptive",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "fixed" => Some(Self::Fixed),
+            "adaptive" => Some(Self::Adaptive),
+            _ => None,
+        }
+    }
+}
+
 /// The default interval between quota probes, five minutes.
 ///
 /// Matches the reference's refresh cadence. A quota window changes slowly, so a
@@ -77,6 +109,23 @@ impl Scheduler {
 
     pub fn disable(&mut self, provider: &str) {
         self.runtime.revoke(provider);
+    }
+
+    /// Disable a provider and drop its rows, because its credential is gone.
+    ///
+    /// Returns whether the published snapshot changed, so the UI can clear the
+    /// bars immediately instead of waiting for the next probe that will never
+    /// come.
+    pub fn remove_provider(&mut self, provider: &str) -> bool {
+        let before = self.snapshot.clone();
+        self.runtime.clear_provider(provider);
+        self.snapshot.rows.retain(|row| row.provider != provider);
+        if self.snapshot.rows.is_empty() {
+            self.snapshot.retry_at_ms = None;
+        } else {
+            self.snapshot.retry_at_ms = self.runtime.snapshot().retry_at_ms;
+        }
+        self.snapshot != before
     }
 
     /// Ask for a refresh. `Manual` is a person pressing the button;
@@ -285,6 +334,32 @@ impl LimitsWorker {
             .unwrap_or(QueuedProbe::Disabled);
         self.wake();
         queued
+    }
+
+    /// Enable a provider in the running scheduler and wake the worker.
+    ///
+    /// Enabling is not a probe: the first one is due at the next interval, so
+    /// saving a credential never makes a network call on its own.
+    pub fn enable(&self, provider: &str, now_ms: i64) {
+        if let Ok(mut scheduler) = self.shared.scheduler.lock() {
+            scheduler.enable(provider, now_ms);
+        }
+        self.wake();
+    }
+
+    /// Disable a provider, drop its rows and wake the worker.
+    ///
+    /// Returns whether the published snapshot changed, so the caller can repaint
+    /// the cleared bars immediately.
+    pub fn disable_and_clear(&self, provider: &str) -> bool {
+        let changed = self
+            .shared
+            .scheduler
+            .lock()
+            .map(|mut scheduler| scheduler.remove_provider(provider))
+            .unwrap_or(false);
+        self.wake();
+        changed
     }
 }
 

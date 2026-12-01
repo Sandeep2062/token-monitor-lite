@@ -13,6 +13,7 @@ use token_monitor_lite::agent::config::merge_environment;
 use token_monitor_lite::agent::config::{ParseOutcome, parse, parse_dotenv};
 use token_monitor_lite::agent::{AgentError, run_once};
 use token_monitor_lite::discovery::HostPaths;
+use token_monitor_lite::limits::live_probe;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -42,6 +43,33 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    // A live probe is its own one-shot command: it neither collects usage nor
+    // needs `--once`, and it refuses before touching the keyring unless the
+    // environment opt-in is set.
+    if let Some(provider) = &config.probe_live {
+        match live_probe::run_live_probe(provider, &environment) {
+            Ok(report) => {
+                let rendered = if config.json {
+                    match live_probe::render_json(&report) {
+                        Ok(json) => json,
+                        Err(error) => {
+                            eprintln!("error: could not render the probe report: {error}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                } else {
+                    live_probe::render_text(&report)
+                };
+                print!("{rendered}");
+                return ExitCode::SUCCESS;
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::from(2);
+            }
+        }
+    }
 
     if !config.once {
         // A watch mode is deliberately not implemented: with Hub sync gone there is

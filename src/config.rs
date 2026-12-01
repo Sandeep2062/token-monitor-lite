@@ -18,6 +18,7 @@ const CREDENTIAL_SETTING_FIELDS: &[&str] = &[
     "commandcodeCookie",
     "copilotApiToken",
     "deepseekApiKey",
+    "deepseekWebToken",
     "devinBearerToken",
     "factoryApiKey",
     "hubHostSecret",
@@ -34,6 +35,7 @@ const CREDENTIAL_SETTING_FIELDS: &[&str] = &[
     "opencodeCookie",
     "opencodeProfiles",
     "opendesignCookie",
+    "openrouterApiKey",
     "openrouterProfiles",
     "qoderCookie",
     "secret",
@@ -46,6 +48,7 @@ const CREDENTIAL_SETTING_FIELDS: &[&str] = &[
     "volcengineAccessKeyId",
     "volcengineAgentAccessKeyId",
     "volcengineAgentSecretAccessKey",
+    "volcengineApiKey",
     "volcengineSecretAccessKey",
     "zaiApiKey",
     "zaiTeamApiKey",
@@ -77,7 +80,88 @@ impl TryFrom<BTreeMap<String, Value>> for Preferences {
     }
 }
 
+/// The non-secret per-provider knobs a probe consults.
+///
+/// These are display/probing preferences, not credentials: a region selects an
+/// origin, a billing mode selects the Token Plan or the wallet. Nothing here can
+/// carry a secret, so it is safe in the settings document. The shape mirrors
+/// [`crate::limits::providers::ProviderProbeSettings`] without its clock and live
+/// flag, which are supplied at probe time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderLimitsSettings {
+    pub zai_api_region: String,
+    pub minimax_api_region: String,
+    pub minimax_billing_mode: String,
+    pub volcengine_region: String,
+    pub volcengine_agent_region: String,
+    /// Qoder's console: `global` or `cn`. The two sites are separate services
+    /// with separate quota pools, so a cookie belongs to exactly one.
+    pub qoder_site: String,
+    /// Alibaba's console variant. Each binds a host, a gateway action and a
+    /// window shape together, so it is one enum rather than two knobs that could
+    /// pick a combination that does not exist.
+    pub alibaba_variant: String,
+}
+
+impl Default for ProviderLimitsSettings {
+    fn default() -> Self {
+        Self {
+            zai_api_region: "global".to_owned(),
+            minimax_api_region: String::new(),
+            minimax_billing_mode: "token-plan".to_owned(),
+            volcengine_region: "cn-beijing".to_owned(),
+            volcengine_agent_region: "cn-beijing".to_owned(),
+            qoder_site: "global".to_owned(),
+            alibaba_variant: "cn".to_owned(),
+        }
+    }
+}
+
+impl ProviderLimitsSettings {
+    /// The `(settings key, value)` pairs this struct writes.
+    fn wire_fields(&self) -> [(&'static str, &str); 7] {
+        [
+            ("zaiApiRegion", self.zai_api_region.as_str()),
+            ("minimaxApiRegion", self.minimax_api_region.as_str()),
+            ("minimaxBillingMode", self.minimax_billing_mode.as_str()),
+            ("volcengineRegion", self.volcengine_region.as_str()),
+            (
+                "volcengineAgentRegion",
+                self.volcengine_agent_region.as_str(),
+            ),
+            ("qoderSite", self.qoder_site.as_str()),
+            ("alibabaVariant", self.alibaba_variant.as_str()),
+        ]
+    }
+
+    /// The probe settings these values produce, stamped with `now_ms`.
+    pub fn to_probe_settings(
+        &self,
+        now_ms: i64,
+    ) -> crate::limits::providers::ProviderProbeSettings {
+        crate::limits::providers::ProviderProbeSettings {
+            zai_api_region: self.zai_api_region.clone(),
+            minimax_api_region: self.minimax_api_region.clone(),
+            minimax_billing_mode: self.minimax_billing_mode.clone(),
+            volcengine_region: self.volcengine_region.clone(),
+            volcengine_agent_region: self.volcengine_agent_region.clone(),
+            qoder_site: self.qoder_site.clone(),
+            alibaba_variant: self.alibaba_variant.clone(),
+            now_ms,
+            is_live_probe: false,
+        }
+    }
+}
+
 impl Preferences {
+    /// Parse a document that a previous write produced.
+    ///
+    /// Used to chain two writes (scalars, then collection sections) so a save is
+    /// one document; going through bytes keeps each step's own retention rule.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(bytes).context("could not decode native settings")
+    }
+
     pub fn clients(&self) -> Option<&str> {
         self.fields.get("clients").and_then(Value::as_str)
     }
@@ -98,6 +182,12 @@ impl Preferences {
     /// agreed with it.
     pub fn has_field(&self, field: &str) -> bool {
         self.fields.contains_key(field)
+    }
+
+    /// The raw JSON of a field, for a shape a flat string accessor cannot carry
+    /// (an object, an array). Read-only, like every other accessor here.
+    pub fn get_value(&self, field: &str) -> Option<&Value> {
+        self.fields.get(field)
     }
 
     pub fn has_clients(&self) -> bool {
@@ -130,6 +220,89 @@ impl Preferences {
             .get("closeToTray")
             .and_then(Value::as_bool)
             .unwrap_or(false)
+    }
+
+    /// The limits providers a fresh install seeded, or the user's saved selection.
+    ///
+    /// `None` means the key is absent or null and the caller should keep every
+    /// registered provider (the pre-seeding behaviour). An empty string is a real
+    /// selection of no providers, so it stays `Some(vec![])` rather than
+    /// collapsing into the absent case.
+    pub fn limit_providers(&self) -> Option<Vec<&str>> {
+        let list = self.fields.get("limitProviders").and_then(Value::as_str)?;
+        Some(
+            list.split(',')
+                .map(str::trim)
+                .filter(|provider| !provider.is_empty())
+                .collect(),
+        )
+    }
+
+    /// Seed the limits provider selection on a fresh install.
+    ///
+    /// Read-modify-write through [`Preferences::with_native_edits`] instead would
+    /// drop the other native fields it owns, so this touches only
+    /// `limitProviders` and retains every other value, including unknown keys.
+    pub fn with_limit_providers_seeded(&self, providers: &[&str]) -> Result<Vec<u8>> {
+        let mut fields = self.fields.clone();
+        fields.insert(
+            "limitProviders".to_owned(),
+            Value::String(providers.join(",")),
+        );
+        serde_json::to_vec(&fields).context("could not encode native settings")
+    }
+
+    /// The non-secret provider knobs a probe consults, as saved.
+    ///
+    /// These are regions and billing modes, never a credential: a secret lives
+    /// only in the keyring and is never read here. An absent or empty value falls
+    /// back to the provider's own default, so a settings file written before this
+    /// section existed reads as the default behaviour.
+    pub fn provider_limits_settings(&self) -> ProviderLimitsSettings {
+        ProviderLimitsSettings {
+            zai_api_region: self
+                .text_setting("zaiApiRegion")
+                .unwrap_or_else(|| ProviderLimitsSettings::default().zai_api_region),
+            minimax_api_region: self.text_setting("minimaxApiRegion").unwrap_or_default(),
+            minimax_billing_mode: self
+                .text_setting("minimaxBillingMode")
+                .unwrap_or_else(|| ProviderLimitsSettings::default().minimax_billing_mode),
+            volcengine_region: self
+                .text_setting("volcengineRegion")
+                .unwrap_or_else(|| ProviderLimitsSettings::default().volcengine_region),
+            volcengine_agent_region: self
+                .text_setting("volcengineAgentRegion")
+                .unwrap_or_else(|| ProviderLimitsSettings::default().volcengine_agent_region),
+            qoder_site: self
+                .text_setting("qoderSite")
+                .unwrap_or_else(|| ProviderLimitsSettings::default().qoder_site),
+            alibaba_variant: self
+                .text_setting("alibabaVariant")
+                .unwrap_or_else(|| ProviderLimitsSettings::default().alibaba_variant),
+        }
+    }
+
+    /// Replace only the non-secret provider knobs, preserving every other key.
+    ///
+    /// Unknown keys and explicit nulls are retained, matching every other native
+    /// edit. Only these five keys are ever written; no credential field is
+    /// touched.
+    pub fn with_provider_limits_settings(&self, patch: &ProviderLimitsSettings) -> Result<Vec<u8>> {
+        let mut fields = self.fields.clone();
+        for (key, value) in patch.wire_fields() {
+            fields.insert(key.to_owned(), Value::String(value.to_owned()));
+        }
+        serde_json::to_vec(&fields).context("could not encode native settings")
+    }
+
+    /// A trimmed, non-empty string field, or `None`.
+    fn text_setting(&self, field: &str) -> Option<String> {
+        self.fields
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
     }
 
     /// The folder auto-export writes to, when it is enabled.
@@ -226,6 +399,163 @@ impl Preferences {
             crate::settings::CURRENCY_FIELD.to_owned(),
             Value::String(appearance.currency.code().to_owned()),
         );
+        // The remaining appearance scalars.
+        fields.insert(
+            crate::settings::UNIT_UNITS_FIELD.to_owned(),
+            Value::String(appearance.units.wire().to_owned()),
+        );
+        fields.insert(
+            crate::settings::CURRENCY_RATE_MODE_FIELD.to_owned(),
+            Value::String(appearance.rate_mode.wire().to_owned()),
+        );
+        fields.insert(
+            crate::settings::WINDOW_BEHAVIOR_FIELD.to_owned(),
+            Value::String(appearance.window_behavior.wire().to_owned()),
+        );
+        fields.insert(
+            crate::settings::TRAY_MODE_FIELD.to_owned(),
+            Value::Bool(appearance.tray_mode),
+        );
+        fields.insert(
+            crate::settings::TRAY_CONTENT_FIELD.to_owned(),
+            Value::String(appearance.tray_content.wire().to_owned()),
+        );
+        fields.insert(
+            crate::settings::BACKGROUND_OPACITY_FIELD.to_owned(),
+            Value::Number(appearance.background_opacity.into()),
+        );
+        fields.insert(
+            crate::settings::LIMITS_ENABLED_FIELD.to_owned(),
+            Value::Bool(appearance.limits_enabled),
+        );
+        fields.insert(
+            crate::settings::LIMITS_REFRESH_MODE_FIELD.to_owned(),
+            Value::String(appearance.limits_refresh_mode.wire().to_owned()),
+        );
+        fields.insert(
+            crate::settings::LIMITS_REFRESH_MS_FIELD.to_owned(),
+            Value::Number(appearance.limits_refresh_ms.into()),
+        );
+        fields.insert(
+            crate::settings::SHOW_LIMIT_USED_FIELD.to_owned(),
+            Value::Bool(appearance.show_limit_used),
+        );
+        fields.insert(
+            crate::settings::MASK_LIMIT_EMAILS_FIELD.to_owned(),
+            Value::Bool(appearance.mask_limit_emails),
+        );
+        fields.insert(
+            crate::settings::MODEL_ALIAS_GROUPING_FIELD.to_owned(),
+            Value::String(appearance.alias_grouping.wire().to_owned()),
+        );
+        fields.insert(
+            crate::settings::START_AT_LOGIN_FIELD.to_owned(),
+            Value::Bool(appearance.start_at_login),
+        );
+        fields.insert(
+            crate::settings::WINDOW_SHORTCUT_FIELD.to_owned(),
+            match &appearance.window_shortcut {
+                Some(shortcut) => Value::String(shortcut.to_string_chord()),
+                None => Value::String(String::new()),
+            },
+        );
+        serde_json::to_vec(&fields).context("could not encode native settings")
+    }
+
+    /// Replace the collection-shaped sections a save writes.
+    ///
+    /// Kept separate from [`Preferences::with_native_edits`] so the scalar save
+    /// stays `Copy`. Like it, this clones the whole document first and replaces
+    /// only named keys: an unknown key, and any unknown key *inside* a known
+    /// object, survives because nothing here rebuilds the document from a schema.
+    pub fn with_section_edits(&self, sections: &SectionEdits<'_>) -> Result<Vec<u8>> {
+        let mut fields = self.fields.clone();
+
+        let modules = sections
+            .home_modules
+            .iter()
+            .map(|module| module.id())
+            .collect::<Vec<_>>()
+            .join(",");
+        fields.insert(
+            crate::settings::HOME_MODULE_ORDER_FIELD.to_owned(),
+            Value::String(modules),
+        );
+        let hidden = sections
+            .hidden_home_modules
+            .iter()
+            .map(|module| module.id())
+            .collect::<Vec<_>>()
+            .join(",");
+        fields.insert(
+            crate::settings::HIDDEN_HOME_MODULES_FIELD.to_owned(),
+            Value::String(hidden),
+        );
+
+        // themeColors is an object this app only ever *adds valid hex* to. An
+        // unknown key inside it stays, because the existing object is merged into
+        // rather than replaced — a preset a newer version stores must not vanish
+        // because this build does not know its name.
+        let mut colors = match fields.remove(crate::settings::THEME_COLORS_FIELD) {
+            Some(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        for key in crate::settings::ThemeColors::KEYS {
+            match sections.theme_colors.get(key) {
+                Some(hex) => {
+                    colors.insert(key.to_owned(), Value::String(hex.to_owned()));
+                }
+                None => {
+                    colors.remove(key);
+                }
+            }
+        }
+        fields.insert(
+            crate::settings::THEME_COLORS_FIELD.to_owned(),
+            Value::Object(colors),
+        );
+
+        let mut rates = serde_json::Map::new();
+        for (code, rate) in sections.currency_rates {
+            if rate.is_finite() && *rate >= crate::settings::MIN_RATE_OVERRIDE {
+                rates.insert(code.clone(), Value::from(*rate));
+            }
+        }
+        fields.insert(
+            crate::settings::CURRENCY_RATES_FIELD.to_owned(),
+            Value::Object(rates),
+        );
+
+        let aliases = sections
+            .model_aliases
+            .iter()
+            .map(|(alias, canonical)| (alias.clone(), Value::String(canonical.clone())))
+            .collect::<serde_json::Map<_, _>>();
+        fields.insert(
+            crate::settings::MODEL_ALIASES_FIELD.to_owned(),
+            Value::Object(aliases),
+        );
+
+        let pricing = sections
+            .custom_pricing
+            .iter()
+            .map(custom_price_json)
+            .collect::<Vec<_>>();
+        fields.insert(
+            crate::settings::CUSTOM_PRICING_FIELD.to_owned(),
+            Value::Array(pricing),
+        );
+
+        let subscriptions = sections
+            .subscriptions
+            .iter()
+            .map(subscription_json)
+            .collect::<Vec<_>>();
+        fields.insert(
+            crate::settings::SUBSCRIPTIONS_FIELD.to_owned(),
+            Value::Array(subscriptions),
+        );
+
         serde_json::to_vec(&fields).context("could not encode native settings")
     }
 
@@ -238,6 +568,36 @@ impl Preferences {
             .get("nativeSourceIds")?
             .as_array()
             .map(|values| values.iter().filter_map(Value::as_str).collect())
+    }
+}
+
+/// The settings sections a save writes, besides appearance scalars.
+///
+/// A borrowed view for the same reason as [`ExportEdits`]: the save must not move
+/// an owned collection out of the draft it is validating.
+#[derive(Clone, Copy, Debug)]
+pub struct SectionEdits<'a> {
+    pub home_modules: &'a [crate::settings::HomeModule],
+    pub hidden_home_modules: &'a [crate::settings::HomeModule],
+    pub theme_colors: &'a crate::settings::ThemeColors,
+    pub currency_rates: &'a [(String, f64)],
+    pub model_aliases: &'a [(String, String)],
+    pub custom_pricing: &'a [crate::settings::CustomPrice],
+    pub subscriptions: &'a [crate::settings::Subscription],
+}
+
+impl<'a> SectionEdits<'a> {
+    /// An empty section set, for a caller that only changes scalars.
+    pub fn empty(theme_colors: &'a crate::settings::ThemeColors) -> Self {
+        Self {
+            home_modules: &[],
+            hidden_home_modules: &[],
+            theme_colors,
+            currency_rates: &[],
+            model_aliases: &[],
+            custom_pricing: &[],
+            subscriptions: &[],
+        }
     }
 }
 
@@ -333,4 +693,127 @@ pub fn inspect_settings(path: &Path) -> Result<ImportInspection> {
         preferences,
         original_bytes: bytes,
     })
+}
+
+/// One custom-pricing entry, omitting unset fields exactly as the reference does.
+///
+/// `None` is omitted rather than written as `null`: a present `0` means "free" and
+/// an absent key means "not set", and a `null` would blur the two.
+fn custom_price_json(entry: &crate::settings::CustomPrice) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("modelId".to_owned(), Value::String(entry.model_id.clone()));
+    let mut put = |key: &str, value: Option<f64>| {
+        if let Some(value) = value {
+            object.insert(key.to_owned(), Value::from(value));
+        }
+    };
+    put("inputPerM", entry.input_per_m);
+    put("outputPerM", entry.output_per_m);
+    put("cacheReadPerM", entry.cache_read_per_m);
+    put("cacheWritePerM", entry.cache_write_per_m);
+    put("cacheWrite1hPerM", entry.cache_write_1h_per_m);
+    Value::Object(object)
+}
+
+/// One subscription record in the reference's stored shape.
+fn subscription_json(subscription: &crate::settings::Subscription) -> Value {
+    let top_ups = subscription
+        .top_ups
+        .iter()
+        .map(|top_up| {
+            serde_json::json!({
+                "id": top_up.id,
+                "date": top_up.date,
+                "amountMinor": top_up.amount_minor,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "id": subscription.id,
+        "provider": subscription.provider,
+        "kind": subscription.kind.wire(),
+        "planName": subscription.plan_name,
+        "amountMinor": subscription.amount_minor,
+        "currency": subscription.currency,
+        "interval": subscription.interval.wire(),
+        "intervalCount": subscription.interval_count,
+        "startDate": subscription.start_date,
+        "autoRenew": subscription.auto_renew,
+        "note": subscription.note,
+        "topUps": top_ups,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_limits_settings_defaults_match_the_providers() {
+        let settings = ProviderLimitsSettings::default();
+        assert_eq!(settings.zai_api_region, "global");
+        assert_eq!(settings.minimax_api_region, "");
+        assert_eq!(settings.minimax_billing_mode, "token-plan");
+        assert_eq!(settings.volcengine_region, "cn-beijing");
+        assert_eq!(settings.volcengine_agent_region, "cn-beijing");
+    }
+
+    #[test]
+    fn an_absent_provider_section_reads_as_the_defaults() {
+        let preferences: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            preferences.provider_limits_settings(),
+            ProviderLimitsSettings::default()
+        );
+    }
+
+    #[test]
+    fn provider_settings_round_trip_and_preserve_every_other_key() {
+        let preferences: Preferences = serde_json::from_str(
+            r#"{"clients":"claude","future":{"enabled":true,"value":null},"pluginState":[1,2]}"#,
+        )
+        .unwrap();
+        let patch = ProviderLimitsSettings {
+            zai_api_region: "bigmodel-cn".to_owned(),
+            minimax_api_region: "cn".to_owned(),
+            minimax_billing_mode: "api".to_owned(),
+            volcengine_region: "cn-shanghai".to_owned(),
+            volcengine_agent_region: "cn-guangzhou".to_owned(),
+            qoder_site: "cn".to_owned(),
+            alibaba_variant: "intl".to_owned(),
+        };
+        let bytes = preferences.with_provider_limits_settings(&patch).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["zaiApiRegion"], "bigmodel-cn");
+        assert_eq!(value["minimaxApiRegion"], "cn");
+        assert_eq!(value["minimaxBillingMode"], "api");
+        assert_eq!(value["volcengineRegion"], "cn-shanghai");
+        assert_eq!(value["volcengineAgentRegion"], "cn-guangzhou");
+        assert_eq!(value["qoderSite"], "cn");
+        assert_eq!(value["alibabaVariant"], "intl");
+        // The unrelated values survive untouched, including an explicit null.
+        assert_eq!(
+            value["future"],
+            serde_json::json!({"enabled": true, "value": null})
+        );
+        assert_eq!(value["pluginState"], serde_json::json!([1, 2]));
+        assert_eq!(value["clients"], "claude");
+
+        let reparsed: Preferences = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reparsed.provider_limits_settings(), patch);
+    }
+
+    #[test]
+    fn a_to_probe_settings_call_carries_the_saved_values() {
+        let settings = ProviderLimitsSettings {
+            zai_api_region: "bigmodel-cn".to_owned(),
+            ..ProviderLimitsSettings::default()
+        };
+        let probe = settings.to_probe_settings(1_794_744_000_000);
+        assert_eq!(probe.zai_api_region, "bigmodel-cn");
+        assert_eq!(probe.minimax_billing_mode, "token-plan");
+        assert_eq!(probe.volcengine_region, "cn-beijing");
+        assert_eq!(probe.now_ms, 1_794_744_000_000);
+        assert!(!probe.is_live_probe);
+    }
 }

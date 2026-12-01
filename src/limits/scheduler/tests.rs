@@ -231,6 +231,47 @@ fn an_unchanged_reprobe_reports_no_change() {
 }
 
 #[test]
+fn removing_a_provider_drops_its_rows_and_reports_the_change() {
+    let source = CountingSource::ok();
+    let mut scheduler = Scheduler::new(300_000);
+    scheduler.enable("claude", 0);
+    scheduler.enable("codex", 0);
+    scheduler.request("claude", Trigger::Manual, 0);
+    scheduler.request("codex", Trigger::Manual, 0);
+    scheduler.run_due(0, &source);
+    assert_eq!(scheduler.snapshot().rows.len(), 2);
+
+    assert!(scheduler.remove_provider("claude"));
+    let remaining = scheduler.snapshot().rows;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].provider, "codex");
+
+    // A provider with no rows and no schedule is not a change.
+    assert!(!scheduler.remove_provider("claude"));
+    // Nor is a provider this scheduler never knew.
+    assert!(!scheduler.remove_provider("unknown"));
+}
+
+#[test]
+fn a_removed_provider_is_no_longer_probed() {
+    let source = CountingSource::ok();
+    let mut scheduler = Scheduler::new(300_000);
+    scheduler.enable("claude", 0);
+    scheduler.request("claude", Trigger::Manual, 0);
+    scheduler.run_due(0, &source);
+    assert_eq!(source.calls(), 1);
+
+    scheduler.remove_provider("claude");
+    assert_eq!(
+        scheduler.request("claude", Trigger::Manual, 1_000),
+        QueuedProbe::Disabled
+    );
+    scheduler.run_due(1_000, &source);
+    assert_eq!(source.calls(), 1, "a removed provider was probed");
+    assert!(scheduler.snapshot().rows.is_empty());
+}
+
+#[test]
 fn an_attempt_helper_is_never_empty() {
     assert_eq!(attempt("claude").provider.provider, "claude");
 }

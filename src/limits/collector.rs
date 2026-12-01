@@ -17,19 +17,18 @@
 //! carries one.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use serde_json::Value;
+use crate::credentials::{CredentialError, CredentialMaterial, CredentialService};
 
-use crate::credentials::{CredentialError, CredentialService};
-
-use super::provider::LimitSource;
-use super::providers::{self, ProviderMeta};
+use super::providers::{
+    self, CredentialReader, LimitProvider, ProbeContext, ProviderMeta, ProviderProbeSettings,
+    ProviderRegistry, SecretVisitor,
+};
 use super::runtime::ProbeDeadline;
 use super::status::LimitStatus;
 use super::store::Attempt;
-use super::transport::{
-    CLAUDE_USAGE, CODEX_USAGE, LimitsTransport, ProbeEndpoint, ProbeResponse, TransportFailure,
-};
+use super::transport::LimitsTransport;
 
 /// The credential-service generation ticket.
 ///
@@ -64,29 +63,53 @@ impl CredentialTickets {
 }
 
 /// One provider the collector knows how to probe.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct ProbeTarget {
-    pub endpoint: ProbeEndpoint,
+    pub provider: &'static dyn LimitProvider,
 }
 
 impl ProbeTarget {
     pub const CLAUDE: Self = Self {
-        endpoint: CLAUDE_USAGE,
+        provider: &providers::claude::CLAUDE,
     };
     pub const CODEX: Self = Self {
-        endpoint: CODEX_USAGE,
+        provider: &providers::codex::CODEX,
     };
 
-    pub fn all() -> [Self; 2] {
-        [Self::CLAUDE, Self::CODEX]
+    /// Every registered target, in catalog order.
+    pub fn all() -> Vec<Self> {
+        ProviderRegistry::registry()
+            .all()
+            .iter()
+            .map(|provider| Self {
+                provider: *provider,
+            })
+            .collect()
     }
 
     pub fn for_provider(provider: &str) -> Option<Self> {
-        Self::all()
-            .into_iter()
-            .find(|target| target.endpoint.provider == provider)
+        ProviderRegistry::registry()
+            .get(provider)
+            .map(|provider| Self { provider })
     }
 }
+
+impl std::fmt::Debug for ProbeTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProbeTarget")
+            .field("provider", &self.provider.id())
+            .finish()
+    }
+}
+
+impl PartialEq for ProbeTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.provider.id() == other.provider.id()
+    }
+}
+
+impl Eq for ProbeTarget {}
 
 /// The collector. Owns no thread and runs no loop; a caller drives it.
 #[derive(Debug)]
@@ -96,13 +119,73 @@ pub struct LimitsCollector<T: LimitsTransport> {
     tickets: CredentialTickets,
 }
 
-/// What one authenticated attempt produced. Never carries the credential.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum AttemptOutcome {
-    Response(ProbeResponse),
-    Transport(TransportFailure),
-    MissingCredential,
-    UnavailableSecret,
+/// A [`CredentialReader`] over the service and this collector's ticket counter.
+///
+/// Every read takes the next ticket and borrows the secret only for the nested
+/// callback, so nothing is held or copied beyond the stack frame.
+struct ServiceCredentialReader<'a> {
+    credentials: &'a CredentialService,
+    tickets: &'a CredentialTickets,
+}
+
+impl CredentialReader for ServiceCredentialReader<'_> {
+    fn with_secrets(&self, ids: &[String], f: SecretVisitor<'_>) -> Result<(), CredentialError> {
+        // Read one credential and recurse inside `authorize`'s callback, so each
+        // secret stays borrowed only while its own callback is on the stack and
+        // is zeroed the moment that callback returns. The buffer holds references
+        // (never copies of the bytes) and is built inside the callback, so it can
+        // never outlive the secret it points into.
+        fn read(
+            reader: &ServiceCredentialReader<'_>,
+            ids: &[String],
+            parent: &[Option<&[u8]>],
+            f: SecretVisitor<'_>,
+        ) -> Result<(), CredentialError> {
+            let Some((id, rest)) = ids.split_first() else {
+                f(parent);
+                return Ok(());
+            };
+            let found = reader.credentials.authorize(
+                reader.tickets.next(),
+                id,
+                |secret| -> Result<(), CredentialError> {
+                    let mut buffer: Vec<Option<&[u8]>> = Vec::with_capacity(parent.len() + 1);
+                    for item in parent {
+                        buffer.push(*item);
+                    }
+                    buffer.push((!secret.is_empty()).then_some(secret));
+                    read(reader, rest, &buffer, &mut *f)
+                },
+            )?;
+            match found {
+                Some(outcome) => outcome,
+                // A missing entry is an absent credential, not an error.
+                None => {
+                    let mut buffer: Vec<Option<&[u8]>> = Vec::with_capacity(parent.len() + 1);
+                    for item in parent {
+                        buffer.push(*item);
+                    }
+                    buffer.push(None);
+                    read(reader, rest, &buffer, &mut *f)
+                }
+            }
+        }
+        let empty: [Option<&[u8]>; 0] = [];
+        read(self, ids, &empty, f)
+    }
+
+    fn has_credential(&self, id: &str) -> bool {
+        self.credentials
+            .authorize(self.tickets.next(), id, |secret| !secret.is_empty())
+            .is_ok_and(|present| present == Some(true))
+    }
+
+    fn update_secret(&self, id: &str, secret: &[u8]) -> Result<(), CredentialError> {
+        let material = CredentialMaterial::from_secret_bytes(secret.to_vec())?;
+        self.credentials
+            .set(self.tickets.next(), id, material)
+            .map(drop)
+    }
 }
 
 impl<T: LimitsTransport> LimitsCollector<T> {
@@ -118,89 +201,61 @@ impl<T: LimitsTransport> LimitsCollector<T> {
         }
     }
 
-    /// Probe one provider.
+    /// Probe every account `target` serves.
     ///
     /// Never panics, never retries and never sleeps: the caller schedules it. A
     /// probe that cannot read a credential makes no request at all, so a missing
     /// keyring entry cannot look like a network failure.
+    pub fn probe_all(
+        &self,
+        target: ProbeTarget,
+        deadline: ProbeDeadline,
+        meta: &ProviderMeta,
+        settings: &ProviderProbeSettings,
+        cancel: &AtomicBool,
+    ) -> Vec<Attempt> {
+        let reader = ServiceCredentialReader {
+            credentials: self.credentials.as_ref(),
+            tickets: &self.tickets,
+        };
+        let ctx = ProbeContext {
+            credentials: &reader,
+            transport: self.transport.as_ref(),
+            deadline,
+            cancel,
+            settings,
+            meta,
+        };
+        target.provider.probe_accounts(&ctx)
+    }
+
+    /// Probe one provider and return its first attempt.
+    ///
+    /// A thin wrapper over [`Self::probe_all`] for callers that want a single
+    /// row; a provider with no attempts yields an `unavailable` row.
     pub fn probe(
         &self,
         target: ProbeTarget,
         deadline: ProbeDeadline,
         meta: &ProviderMeta,
     ) -> Attempt {
-        let source = LimitSource::Oauth;
-        let provider = target.endpoint.provider;
-        let status = match self.attempt(target, deadline) {
-            Ok(AttemptOutcome::Response(response)) if response.is_success() => {
-                return self.map_success(provider, &response, meta);
-            }
-            Ok(AttemptOutcome::Response(response)) => response.failure_status(),
-            Ok(AttemptOutcome::Transport(TransportFailure::Timeout)) => LimitStatus::Timeout,
-            Ok(AttemptOutcome::Transport(TransportFailure::Unreachable)) => {
-                LimitStatus::Unavailable
-            }
-            Ok(AttemptOutcome::MissingCredential) => LimitStatus::NotConfigured,
-            Ok(AttemptOutcome::UnavailableSecret) => LimitStatus::Unavailable,
-            Err(CredentialError::Unavailable) => LimitStatus::Unavailable,
-            Err(CredentialError::TimedOut | CredentialError::Busy) => LimitStatus::Timeout,
-            Err(CredentialError::Closed | CredentialError::WorkerPanicked) => LimitStatus::Error,
-            Err(_) => LimitStatus::NotConfigured,
-        };
-        providers::failure(provider, status, source, meta)
+        let settings = ProviderProbeSettings::default();
+        let cancel = AtomicBool::new(false);
+        self.probe_all(target, deadline, meta, &settings, &cancel)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                providers::failure(
+                    target.provider.id(),
+                    LimitStatus::Unavailable,
+                    target.provider.credential_lane().source,
+                    meta,
+                )
+            })
     }
 
-    /// One authenticated request, with the secret borrowed only for its duration.
-    fn attempt(
-        &self,
-        target: ProbeTarget,
-        deadline: ProbeDeadline,
-    ) -> Result<AttemptOutcome, CredentialError> {
-        let outcome = self.credentials.authorize(
-            self.tickets.next(),
-            &target.endpoint.credential_id(),
-            |secret| {
-                if secret.is_empty() {
-                    return AttemptOutcome::MissingCredential;
-                }
-                // A token that is not UTF-8 is not a bearer token.
-                let Ok(token) = std::str::from_utf8(secret) else {
-                    return AttemptOutcome::UnavailableSecret;
-                };
-                match self
-                    .transport
-                    .fetch(&target.endpoint, token, deadline.deadline())
-                {
-                    Ok(response) => AttemptOutcome::Response(response),
-                    Err(failure) => AttemptOutcome::Transport(failure),
-                }
-            },
-        )?;
-        Ok(outcome.unwrap_or(AttemptOutcome::MissingCredential))
-    }
-
-    /// Map a successful body to a row, or say why it was not usable.
-    fn map_success(
-        &self,
-        provider: &str,
-        response: &ProbeResponse,
-        meta: &ProviderMeta,
-    ) -> Attempt {
-        let payload: Value = serde_json::from_str(&response.body).unwrap_or(Value::Null);
-        let mapped = match provider {
-            "claude" => providers::claude_from_usage(&payload, meta),
-            "codex" => providers::codex_from_rate_limits(&payload, meta),
-            _ => None,
-        };
-        mapped.unwrap_or_else(|| {
-            // A 2xx with no recognizable quota is not "ok": it is a body this
-            // build cannot read, which is what `unavailable` means.
-            providers::failure(provider, LimitStatus::Unavailable, LimitSource::Oauth, meta)
-        })
-    }
-
-    /// The targets this build can probe.
-    pub fn targets() -> [ProbeTarget; 2] {
+    /// The targets this build can probe, in catalog order.
+    pub fn targets() -> Vec<ProbeTarget> {
         ProbeTarget::all()
     }
 }

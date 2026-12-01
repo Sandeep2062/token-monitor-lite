@@ -10,15 +10,18 @@ const native = JSON.parse(fs.readFileSync('assets/catalog.json', 'utf8'));
 // README.md under "Upstream parity"; this list is pinned so a client can never
 // be added to the catalog without saying so here, while every upstream row
 // stays exactly what upstream declares.
+//
+// `junie` and `opencodereview` were extensions here while the pin was 0.88.0.
+// The 0.95.0 catalog declares both, so they moved out of this list and into the
+// upstream rows; leaving them here would assert the opposite of what upstream now
+// says and fail the `!upstreamIds.has(id)` check below.
 const EXTENSION_CLIENTS = [
   'kimchi',
   'mux',
-  'junie',
   'augment',
   'gjc',
   'codebuff',
   'freebuff',
-  'opencodereview',
   'trae',
   'bb',
   'roocode',

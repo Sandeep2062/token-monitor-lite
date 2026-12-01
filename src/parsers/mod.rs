@@ -46,6 +46,7 @@ pub mod opencodereview;
 pub mod pi;
 pub mod prime_agent;
 pub mod proma;
+pub mod qoder;
 pub mod qodercn;
 pub mod qwen;
 pub mod reasonix;

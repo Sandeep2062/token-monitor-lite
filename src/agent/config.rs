@@ -1,8 +1,8 @@
 //! Command-line and environment parsing for the headless agent.
 //!
-//! Hand-rolled rather than using `clap`: the surface is six flags, and this
-//! project pins every dependency and maintains a generated notices table, so a
-//! new supply-chain entry has to earn its place. Parsing six flags does not.
+//! Hand-rolled rather than using `clap`: the surface is small, and this project
+//! pins every dependency and maintains a generated notices table, so a new
+//! supply-chain entry has to earn its place. Parsing a handful of flags does not.
 //!
 //! Precedence is the documented one (`configuration.md`):
 //! **CLI flag → env var (real or `.env`) → built-in default.**
@@ -19,6 +19,11 @@ pub struct AgentConfig {
     pub timezone: Option<String>,
     pub store: Option<PathBuf>,
     pub json: bool,
+    /// A provider to probe live, when `--probe-live` was given.
+    ///
+    /// Never a default: a live probe happens only when asked for by name, and
+    /// only when `TOKEN_MONITOR_ALLOW_LIVE_PROBE=1` is set.
+    pub probe_live: Option<String>,
 }
 
 /// What the client selection says.
@@ -101,6 +106,7 @@ OPTIONS:
     --timezone <iana>      Bucket timezone
     --store <dir>          Store root
     --json                 Emit the summary as JSON
+    --probe-live <provider>  Probe one provider now, redacted (needs the env opt-in)
     --help                 Show this help
     --version              Show the version
 
@@ -108,11 +114,21 @@ ENVIRONMENT (CLI overrides env):
     TOKEN_MONITOR_CLIENTS      Same as --clients
     TOKEN_MONITOR_TIMEZONE     Same as --timezone
     TOKEN_MONITOR_LITE_DATA_DIR  Same as --store
+    TOKEN_MONITOR_ALLOW_LIVE_PROBE  Must be 1 to allow --probe-live
+
+--probe-live makes one real request to the named provider (claude or codex) and
+prints a redacted report. It is a developer command, off by default: without
+TOKEN_MONITOR_ALLOW_LIVE_PROBE=1 it refuses before reading a credential.
 
 Hub variables are out of scope for this build and are refused rather than
 ignored: TOKEN_MONITOR_HUB_URL, TOKEN_MONITOR_SECRET,
 TOKEN_MONITOR_DEVICE_ID, TOKEN_MONITOR_SYNC_SESSION_TITLES.
 ";
+
+/// The help text, including the `--probe-live` opt-in.
+pub fn help_text() -> &'static str {
+    USAGE
+}
 
 /// Variables that belong to the dropped Hub feature.
 ///
@@ -141,12 +157,13 @@ pub fn parse(
     let mut timezone: Option<String> = None;
     let mut store: Option<PathBuf> = None;
     let mut json = false;
+    let mut probe_live: Option<String> = None;
 
     let mut index = 0;
     while index < args.len() {
         let argument = args[index].as_str();
         match argument {
-            "--help" | "-h" => return Ok(ParseOutcome::Print(USAGE.to_owned())),
+            "--help" | "-h" => return Ok(ParseOutcome::Print(help_text().to_owned())),
             "--version" | "-V" => {
                 return Ok(ParseOutcome::Print(format!(
                     "token-monitor-lite-agent {version}\n"
@@ -155,7 +172,7 @@ pub fn parse(
             "--once" => once = true,
             "--dry-run" => dry_run = true,
             "--json" => json = true,
-            "--clients" | "--timezone" | "--store" => {
+            "--clients" | "--timezone" | "--store" | "--probe-live" => {
                 index += 1;
                 let value = args
                     .get(index)
@@ -163,6 +180,7 @@ pub fn parse(
                 match argument {
                     "--clients" => clients = Some(ClientSelection::parse(value)),
                     "--timezone" => timezone = Some(value.clone()),
+                    "--probe-live" => probe_live = Some(probe_live_value(value)?),
                     _ => store = Some(PathBuf::from(value)),
                 }
             }
@@ -173,6 +191,7 @@ pub fn parse(
                         "--clients" => clients = Some(ClientSelection::parse(value)),
                         "--timezone" => timezone = Some(value.to_owned()),
                         "--store" => store = Some(PathBuf::from(value)),
+                        "--probe-live" => probe_live = Some(probe_live_value(value)?),
                         _ => {
                             return Err(ParseError::new(format!(
                                 "unknown option {flag}\n\n{USAGE}"
@@ -225,7 +244,18 @@ pub fn parse(
                 .map(PathBuf::from)
         }),
         json,
+        probe_live,
     }))
+}
+
+/// A `--probe-live` value must name a provider. An empty value is a mistake, not
+/// a request to probe nothing.
+fn probe_live_value(value: &str) -> Result<String, ParseError> {
+    let provider = value.trim();
+    if provider.is_empty() {
+        return Err(ParseError::new("--probe-live needs a provider"));
+    }
+    Ok(provider.to_owned())
 }
 
 /// Read a `.env` file into a map.
@@ -280,6 +310,7 @@ pub fn merge_environment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::live_probe::LIVE_PROBE_ENV;
 
     fn argv(list: &[&str]) -> Vec<String> {
         list.iter().map(|value| (*value).to_owned()).collect()
@@ -320,6 +351,37 @@ mod tests {
         assert_eq!(config.timezone, None);
         assert_eq!(config.store, None);
         assert!(!config.json);
+        assert_eq!(config.probe_live, None);
+    }
+
+    #[test]
+    fn probe_live_is_parsed_in_both_spellings_and_is_off_by_default() {
+        assert_eq!(
+            config(&["--probe-live", "claude"], &[])
+                .probe_live
+                .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            config(&["--probe-live=codex"], &[]).probe_live.as_deref(),
+            Some("codex")
+        );
+        assert_eq!(config(&[], &[]).probe_live, None);
+        // The flag and its opt-in are documented where a developer will look.
+        assert!(help_text().contains("--probe-live <provider>"));
+        assert!(help_text().contains(LIVE_PROBE_ENV));
+        // A missing or empty value names no provider, so it is refused rather
+        // than probing something.
+        for args in [&["--probe-live"][..], &["--probe-live="][..]] {
+            let error = parse(&argv(args), &envmap(&[]), "1").expect_err("must fail");
+            assert!(
+                error.to_string().contains("--probe-live needs"),
+                "{args:?}: {error}"
+            );
+        }
+        let empty = ["--probe-live", ""];
+        let error = parse(&argv(&empty), &envmap(&[]), "1").expect_err("must fail");
+        assert!(error.to_string().contains("--probe-live needs a provider"));
     }
 
     #[test]

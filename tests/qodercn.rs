@@ -14,7 +14,7 @@ use token_monitor_lite::accounting::TokenCounts;
 use token_monitor_lite::parsers::ReaderError;
 use token_monitor_lite::parsers::qodercn::{
     CLIENT, DEFAULT_MODEL, Lane, QodercnReader, QodercnRow, database_counters, display_model,
-    jsonl_counters, transcript_model,
+    jsonl_counters, jsonl_counters_with_reasoning, transcript_model,
 };
 use token_monitor_lite::source_inputs::QodercnAdapter;
 
@@ -53,6 +53,7 @@ fn row<'a>(lane: Lane, prompt: u64, cached: u64, output: u64) -> QodercnRow<'a> 
         prompt,
         cached,
         output,
+        reasoning: 0,
         model: Some("qmodel"),
         workspace: None,
         created_at_ms: 1_782_718_000_000,
@@ -250,6 +251,84 @@ fn a_transcript_line_uses_the_same_split_as_the_database() {
         }
     );
     assert_eq!(rows[0].timestamp_ms, 1_781_949_605_000);
+}
+
+#[test]
+fn a_transcript_line_records_reasoning_as_its_own_bucket() {
+    let mut reader = QodercnReader::new("sess-file");
+    reader
+        .ingest_record(
+            br#"{"type":"assistant","sessionId":"s9","timestamp":"2026-06-20T10:00:05Z","message":{"id":"m1","model":"qmodel","usage":{"input_tokens":60,"cache_read_input_tokens":40,"output_tokens":20,"reasoning_tokens":10}}}"#,
+        )
+        .unwrap();
+    let rows = reader.snapshot();
+    assert_eq!(rows.len(), 1);
+    // The prompt count is cache-inclusive, so input is 60-40 and reasoning is
+    // recorded separately rather than folded into output.
+    assert_eq!(
+        rows[0].tokens,
+        TokenCounts {
+            input: 20,
+            output: 20,
+            cache_read: 40,
+            cache_write: 0,
+            reasoning: 10,
+        }
+    );
+}
+
+#[test]
+fn a_gemini_style_transcript_line_splits_the_cache_inclusive_prompt_once() {
+    let mut reader = QodercnReader::new("sess-file");
+    reader
+        .ingest_record(
+            br#"{"type":"assistant","sessionId":"s9","timestamp":"2026-06-20T10:00:05Z","message":{"id":"m1","model":"qmodel","usage":{"promptTokenCount":100,"cachedContentTokenCount":30,"candidatesTokenCount":25,"thoughtsTokenCount":5}}}"#,
+        )
+        .unwrap();
+    let rows = reader.snapshot();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].tokens,
+        TokenCounts {
+            input: 70,
+            output: 25,
+            cache_read: 30,
+            cache_write: 0,
+            reasoning: 5,
+        }
+    );
+}
+
+#[test]
+fn a_dynamic_model_slot_stays_as_recorded() {
+    // The model behind these slots changes with every release, so the code is
+    // kept as recorded instead of being mapped to a guessed display name.
+    for slot in ["dfmodel", "gfmodel", "qfmodel"] {
+        assert_eq!(display_model(slot), slot);
+        assert_eq!(transcript_model(slot), slot);
+    }
+}
+
+#[test]
+fn the_counters_with_reasoning_accept_both_lane_spellings() {
+    let cn = json!({
+        "input_tokens": 60,
+        "cache_read_input_tokens": 40,
+        "output_tokens": 20,
+        "reasoning_tokens": 10,
+    });
+    assert_eq!(jsonl_counters_with_reasoning(&cn), Ok((60, 40, 20, 10)));
+
+    let gemini = json!({
+        "promptTokenCount": 100,
+        "cachedContentTokenCount": 30,
+        "candidatesTokenCount": 25,
+        "thoughtsTokenCount": 5,
+    });
+    assert_eq!(jsonl_counters_with_reasoning(&gemini), Ok((100, 30, 25, 5)));
+
+    // The legacy three-tuple accessor drops the reasoning bucket.
+    assert_eq!(jsonl_counters(&cn), Ok((60, 40, 20)));
 }
 
 #[test]

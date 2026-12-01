@@ -7,7 +7,17 @@ Token Monitor Lite is the only product. The Token Monitor reference and Tokscale
 | Evidence | Exact revision | Retained location | Verification |
 |---|---|---|---|
 | Tokscale (`Javis603/tokscale`) | `d3df620b2cdd9502c70aececdbc6ece61fe26fc9` | `/home/azureuser/.local/state/token-monitor-lite/evidence/tokscale-d3df620b2cdd9502c70aececdbc6ece61fe26fc9` | Verification helper checked 31 retained source/fixture entries with `failures: []`; no manifest-only entries. |
-| Token Monitor `0.88.0` | `2e55113488888d2e784f159cd92f2d4eee157fbd` | `/home/azureuser/.local/state/token-monitor-lite/evidence/token-monitor-2e55113488888d2e784f159cd92f2d4eee157fbd` | Verification helper checked all 14 manifest entries with `failures: []`; no manifest-only entries. |
+| Token Monitor `0.95.0` | `4a36ad4f487271a5cd2450914a9ce56376295501` | `git tag v0.95.0` in the read-only `token-monitor/` reference checkout | Read-only inspection of the tagged tree. The retained evidence directory still holds the `0.88.0` snapshot; see the note below. |
+| Token Monitor `0.88.0` (previous pin) | `2e55113488888d2e784f159cd92f2d4eee157fbd` | `/home/azureuser/.local/state/token-monitor-lite/evidence/token-monitor-2e55113488888d2e784f159cd92f2d4eee157fbd` | Verification helper checked all 14 manifest entries with `failures: []`; no manifest-only entries. **This is the retained pre-release `0.88.0`-labeled checkout the earlier migration notes cite, not the tag** — its `package.json` says `0.88.0` and it had already promoted `gemini` in `clientCatalog.js`. The tagged `v0.88.0` commit in `token-monitor/` is `4fcba817885568eca31b39e585f4346e9af5245a`, which is the base the drift document diffs against. Superseded by `0.95.0` for catalog parity. |
+
+The pin is `0.95.0`. What changed and why, per behaviour, is
+`docs/migration/drift-0.88-to-0.95.md`.
+
+**UNVERIFIED**: no new *evidence directory* was materialised for `4a36ad4f…`.
+The 0.95.0 facts in this repository were established by reading the tagged tree
+directly (`git show v0.95.0^{commit}:<path>`), not from a retained manifest with
+byte counts and digests. Refresh the evidence snapshot before citing 0.95.0 byte
+sizes or hashes anywhere.
 
 The evidence directories contain source and manifests, not runnable reference applications. Behavior was established by read-only source/fixture inspection. Future branches or similarly named files are not acceptable substitutes.
 

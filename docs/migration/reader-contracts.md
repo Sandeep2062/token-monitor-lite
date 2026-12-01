@@ -1,6 +1,6 @@
 # Gate 2A reader and source contracts
 
-This document freezes the Token Monitor Lite Gate 2A ingestion contract. The evidence pins are Tokscale `d3df620b2cdd9502c70aececdbc6ece61fe26fc9` and Token Monitor `2e55113488888d2e784f159cd92f2d4eee157fbd` (`0.88.0`). Exact paths, hashes, licenses, and fixture provenance are in [parser provenance](parser-provenance.md).
+This document freezes the Token Monitor Lite Gate 2A ingestion contract. The evidence pins are Tokscale `d3df620b2cdd9502c70aececdbc6ece61fe26fc9` and Token Monitor `4a36ad4f487271a5cd2450914a9ce56376295501` (`0.95.0`). Exact paths, hashes, licenses, and fixture provenance are in [parser provenance](parser-provenance.md); what changed from the previous `0.88.0` pin is in [the drift record](drift-0.88-to-0.95.md).
 
 The tables describe the **selected Gate 2A target**, not the narrower implementation that existed when this contract was frozen. Each admitted shape is exactly one of:
 
@@ -52,6 +52,7 @@ All arithmetic is checked. Invalid signs, non-integral or unsafe values, inconsi
 | Pi-format response | Canonical client + `responseId`, or entry ID plus immutable event fields | The identity is deliberately session-independent so copied fork records merge only when their content agrees; conflicts are visible unsupported. |
 | Antigravity usage row | Canonical client + session + `responseId`, else source-local ordinal | A repeated response identity is not collapsed across files. |
 | Qwen assistant row | Canonical client + session + emitted ordinal | Qwen JSONL carries no per-message id, so the stable ordinal is the identity. |
+| Qoder assistant row | Canonical client + source namespace + transcript session + `message.id` (else `uuid`, else the session tail) | The dedup key appends the record's timestamp, so a replayed line collapses on itself while a distinct call at a different time stays separate. A missing session id is the literal `unknown`; a missing timestamp uses the source-local file mtime. |
 | Reasonix stat | Canonical client + stats file session + line ordinal + request/total counts | The daily stats file partitions otherwise identical rows. |
 | Muse completion | Canonical client + stream session + `sequence` and token components | Replayed events collapse while distinct calls cannot share one. |
 | MiniMax Code envelope | Canonical client + session + turn + pending index + token components | Usage waits for the model-bearing result and never gets a guessed model. |
@@ -229,7 +230,7 @@ The Copilot CLI appends one event log per session at `<home>/.copilot/session-st
 | Any other event (`assistant.message`, `tool.execution_*`, hooks) | ignored non-usage | Conversation plumbing, no billing counters. | No ownership change. |
 | A record whose counters are all zero | ignored non-usage | Bills nothing, so a zero row would be indistinguishable from a measured one. | No ownership change. |
 | Cache read + cache write greater than `inputTokens` | declined record | Refused rather than clamped. | Prior rows retained; `declined_records` increments. |
-| `~/.copilot/otel` **and** `session-state` both present | known limitation | The two lanes describe the same calls with no shared identifier — this one keys on `accounting.usageId`, the OTel lane on `gen_ai.response.id` — so cross-lane merging cannot join them and enabling both double counts. | Documented rather than silently guessed at. |
+| `~/.copilot/otel` **and** `session-state` both present | **resolved: OTel lane skipped** | The two lanes describe the same calls with no shared identifier — this one keys on `accounting.usageId`, the OTel lane on `gen_ai.response.id` — so cross-lane merging cannot join them and reading both double counted. Discovery now prefers the `session-state` lane, because it carries the authoritative per-call counters while OTel is opt-in telemetry that may be sampled or partial. When it is skipped, discovery emits `DiscoveryNotice::CopilotLaneSkipped { lane: "copilot-jsonl", kept: "copilot-cli-jsonl" }`, so the exclusion is visible in the report rather than silently missing. The OTel lane is still read on a machine where no `session-state` log exists. | No double count, and the skip is recorded. |
 | Chat-session lane and this lane | disjoint, checked | On the development host the two Copilot stores share no session id at all: 7 `session-state` directories against 51 `chatSessions` files, zero in common, and none of the 7 `accounting.sourceSessionId` values appears among the chat-session ids. The CLI and the editor write separate sessions, so the two lanes do not overlap. | Checked rather than assumed; the OTel exporter is the only lane that can. |
 
 ## Kiro SQLite matrix
@@ -641,27 +642,52 @@ DeepSeek Harness writes one append-only JSONL transcript per session under `<DSH
 | Malformed JSON, a negative or non-integral counter | declined record | Skip and count this record; every other record in the source still publishes. | Prior rows retained; `declined_records` increments. |
 | Per-call generation latency (`duration_ms`), `is_turn_start`, and the compressed-source cache with its fingerprint | visible unsupported | Not guessed. Latency needs the `step/start` anchor and turn-start needs the `(turn, step)` slot map; both are aggregation concerns in this codebase rather than properties of one observation. | No source slot. |
 
-## Qoder CN matrix
+## Qoder matrix
 
-Qoder CN is one opt-in, fork-only client with two lanes. The legacy store is a `chat_message` table at `<app-support>/QoderCN/SharedClientCache/cache/db/local.db`, where the app-support root is `~/Library/Application Support` on macOS, the roaming app-data directory on Windows, and `XDG_CONFIG_HOME` (falling back to `<home>/.config`) elsewhere. The current lane is Claude-compatible JSONL under `~/.qoder-cn/projects`.
+Qoder is the international client added at `v0.95.0`, read by `QoderReader` as source format `qoder-jsonl` (storage schema v51). It is **not** `qodercn`: a separate catalog row, a separate root and a separate env override, and enabling one never scans the other. The lane is one Claude-compatible JSONL transcript per session under `<QODER_CONFIG_DIR>/projects`, falling back to `~/.qoder/projects`.
 
-**Both lanes report a cache-inclusive prompt count.** The same two arithmetic rules therefore apply in each: `input` is `prompt - cached` clamped at zero, and `cache_read` is `min(prompt, cached)`. Without the split the cache read would be counted twice, once inside the prompt and once as its own bucket. `cache_write` and `reasoning` are never persisted by the app and stay zero rather than being inferred.
+**Its arithmetic is deliberately not the CN rule.** International transcripts report `input_tokens` and `cache_read_input_tokens` as **separate** buckets, so nothing is subtracted. Sharing the CN split with this lane would inflate or deflate every row by its cached share. The single documented exception is Gemini-style `promptTokenCount`, which is cache-inclusive and is split once.
+
+`reasoning_tokens` (else `thoughtsTokenCount`) is recorded as its own bucket and relies on the accounting layer, which already sums reasoning into its total, rather than being folded into `output` twice.
 
 | Input shape | Status | Normalized result / parser state | Session ownership and failure rule |
 |---|---|---|---|
-| Assistant database row with `token_info` present, non-empty and not `{}` | supported | One observation from `prompt_tokens` minus `cached_tokens`, plus `completion_tokens`. | Session is `qodercn:db:<database file>:<session_id or request_id or id or rowid>`; identity appends `id`. |
-| Assistant transcript line with a `message.usage` object | supported | The same split over `input_tokens`, `cache_read_input_tokens` and `output_tokens`. | Session is `qodercn:jsonl:<file stem>:<sessionId or unknown>`; identity appends `message.id`, else `uuid`. |
+| Assistant transcript line whose `message.usage` is an object | supported | One observation from the separate input/cache/output counters plus the reasoning bucket. | Session is `qoder:<source>:<sessionId or unknown>`; identity appends `message.id`, else `uuid`, else the session tail. A replayed line collapses on `identity + timestamp`. |
+| Non-assistant line, or an assistant line with no `usage` object | ignored non-usage | No observation; the line is skipped rather than rejected. | No ownership change. |
+| Gemini-style `promptTokenCount` / `cachedContentTokenCount` / `candidatesTokenCount` | supported, split once | `input = prompt - cached`, `cache_read = min(prompt, cached)`. The remaining counters are read as reported. | As above. |
+| Row whose input, cache, output and reasoning are all zero | ignored non-usage | No observation: a plan-billed first-party row records credits and a context ratio but no tokens, which is uncountable rather than measured zero. An output-only row is kept. | No ownership change. |
+| Routing tier (`auto`, `ultimate`, `performance`, `efficient`, `lite`) | supported, unpriced | The tier name is kept **with no provider hint**, so catalog pricing cannot attach a price to it and no cheaper model is substituted. | As above. |
+| Dynamic slot (`dfmodel`, `gfmodel`, `qfmodel`) | supported, unmapped | The code stays exactly as recorded. The model behind a slot changes per release, so it is never mapped to a display name. | As above. |
+| A real model id, with or without a `qoder-custom-<profile>/` prefix | supported, priced | Only that prefix is stripped; the remaining model may itself be provider-qualified and is not split further. The client is the provider hint. | As above. |
+| Missing model | supported | `qoder-agent`, the pinned reader's documented fallback. | As above. |
+| A `cwd` path, or a bare workspace name | supported | The bare name becomes the label. A path never becomes `workspace_key`: the store rejects absolute-path text in identity columns, so only the final component survives, as a label. | As above. |
+| Negative, non-numeric or missing required counter; non-object `usage`; control character in an identity | declined record | Skip and count this record; every other record in the source still publishes. A fractional counter truncates, matching the pinned `Number(value)` adapter. | Prior rows retained; `declined_records` increments. |
+| A transcript `timestamp` | supported | Stored as recorded; a record with no timestamp uses the source-local file mtime. | As above. |
+| Character-count estimation, the per-source last-complete-snapshot cache, and credits crossing into usage | visible unsupported / ignored | Not guessed. The reference disables estimation for both Qoder lanes, a failed read is a visible failure that keeps the prior committed generation, and credits are quota units rather than tokens. | No source slot. |
+
+## Qoder CN matrix
+
+Qoder CN is one opt-in, fork-only client. At `v0.95.0` it has **one discovered lane**: the Claude-compatible JSONL transcripts under `<projects>`, where the root resolves `TOKEN_MONITOR_QODER_CN_PROJECTS_PATH` > `QODERCN_CONFIG_DIR/projects` > `~/.qoder-cn/projects`. The legacy `chat_message` store at `<app-support>/QoderCN/SharedClientCache/cache/db/local.db` is **no longer discovered**: 0.95.0 retired legacy SQLite scanning, so `QodercnSqlite` survives only as an adapter for a database retained from an earlier build, not as a discovery root.
+
+**The lane reports a cache-inclusive prompt count.** Two arithmetic rules apply: `input` is `prompt - cached` clamped at zero, and `cache_read` is `min(prompt, cached)`. Without the split the cache read would be counted twice, once inside the prompt and once as its own bucket. `cache_write` is never persisted by the app and stays zero rather than being inferred. A reported reasoning count (`reasoning_tokens`, else `thoughtsTokenCount`) is recorded as its own bucket and relies on the accounting layer rather than being folded into `output` twice.
+
+| Input shape | Status | Normalized result / parser state | Session ownership and failure rule |
+|---|---|---|---|
+| Assistant transcript line with a `message.usage` object | supported | The cache-inclusive split over `input_tokens`, `cache_read_input_tokens` and `output_tokens`, plus the reasoning bucket. | Session is `qodercn:jsonl:<source>:<sessionId or unknown>`; identity appends `message.id`, else `uuid`, else the session tail. |
+| Gemini-style `promptTokenCount` / `cachedContentTokenCount` / `candidatesTokenCount` | supported, split once | `input = prompt - cached`, `cache_read = min(prompt, cached)`. This is the same split applied a single time, not a second one. | As above. |
 | `cached` larger than `prompt` | supported, clamped | `input` saturates at zero and `cache_read` takes the prompt, so the row stays internally consistent instead of going negative. | As above. |
-| Row whose prompt and output are both zero | ignored non-usage | No observation: a plan-billed first-party row records credits and a context ratio but no tokens, which is not measured zero usage. An output-only row is kept. | No ownership change. |
+| Row whose prompt, output and reasoning are all zero | ignored non-usage | No observation: a plan-billed first-party row records credits and a context ratio but no tokens, which is not measured zero usage. An output-only row is kept. | No ownership change. |
 | Internal model code such as `qmodel` or `gm51model` | supported, priced | The app's own display name (`Qwen3.7-Plus`, `GLM-5.2`), with the client as provider hint. A `qoder-custom-<profile>/` prefix is stripped first; the remaining model may itself be provider-qualified and is not split further. | As above. |
 | Unmapped code, or a routing tier (`auto`, `ultimate`, `performance`, `efficient`, `lite`) | supported, unpriced | The code or the tier name is kept **with no provider hint**, so catalog pricing cannot attach a price to a tier name and no cheaper model is substituted. | As above. |
+| Dynamic slot (`dfmodel`, `gfmodel`, `qfmodel`) | supported, unmapped | The code stays exactly as recorded. `dfmodel` was removed from `MODEL_DISPLAY_NAMES`, so no dynamic slot is mapped to a guessed display name. | As above. |
 | Missing model | supported | `qoder-agent`, the pinned reader's documented fallback. | As above. |
 | Bare `project_name`, or a `cwd` path | supported | The bare name becomes the workspace label. A path never becomes `workspace_key`: the store rejects absolute-path text in identity columns, so only the final component survives, as a label. | As above. |
 | Project name exactly `.` | ignored | The app's "no project" sentinel is not a label. | As above. |
 | Negative, non-numeric or missing required counter; non-object `token_info`/`usage`; control character in an identity | declined record | Skip and count this record; every other record in the source still publishes. A fractional counter truncates, matching the pinned `Number(value)` adapter, because the value is a real reading rather than a malformed one. | Prior rows retained; `declined_records` increments. |
-| `gmt_create`, or the transcript `timestamp` | supported | Stored as recorded; an unparseable transcript timestamp falls back to the epoch, which falls outside any window. | As above. |
-| Missing `chat_session` table or `project_name` column | supported | The project subquery is replaced by `NULL`; the probe decides, rather than inferring from a failed prepare. | As above. |
-| Per-source last-complete-snapshot cache with db/WAL fingerprints, the `unpriced:qodercn` marker, cross-format dedup, and the `TOKEN_MONITOR_QODER_CN_*` overrides | visible unsupported / ignored | Not guessed. A failed read is a visible failure that keeps the prior committed generation, which the runtime already guarantees; no second copy is maintained. | No source slot. |
+| A transcript `timestamp` | supported | Stored as recorded; an unparseable timestamp falls back to the epoch, which falls outside any window. | As above. |
+| Assistant database row with `token_info` present, non-empty and not `{}` | supported by the retained adapter, **not discovered** | One observation from `prompt_tokens` minus `cached_tokens`, plus `completion_tokens`. `QodercnSqlite` remains in `src/sources.rs`/`src/source_inputs.rs` so a database carried over from an earlier build still opens; no discovery root admits it. | Session is `qodercn:db:<database file>:<session_id or request_id or id or rowid>`; identity appends `id`. |
+| Missing `chat_session` table or `project_name` column | supported by the retained adapter, **not discovered** | The project subquery is replaced by `NULL`; the probe decides, rather than inferring from a failed prepare. | As above. |
+| Per-source last-complete-snapshot cache with db/WAL fingerprints, the `unpriced:qodercn` marker, and cross-format dedup | visible unsupported / ignored | Not guessed. A failed read is a visible failure that keeps the prior committed generation, which the runtime already guarantees; no second copy is maintained. | No source slot. |
 
 ## CatPaw matrix
 

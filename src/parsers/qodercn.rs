@@ -1,21 +1,27 @@
-//! Qoder CN local usage, adapted from the pinned Token Monitor fork reader
-//! `crates/tokscale-core/src/token_monitor/qodercn.rs`. See
-//! docs/migration/parser-provenance.md.
+//! Qoder CN local usage, aligned with Token Monitor 0.95.0. See
+//! docs/migration/parser-provenance.md and docs/migration/drift-0.88-to-0.95.md.
 //!
-//! Qoder CN is one opt-in, fork-only client with two lanes:
+//! Qoder CN has two lanes:
 //!
-//! - the legacy `SharedClientCache/cache/db/local.db` SQLite store, whose
-//!   `chat_message` rows carry `token_info` JSON;
 //! - the Claude-compatible JSONL transcripts that 2026-09+ builds write under
-//!   `~/.qoder-cn/projects`.
+//!   `~/.qoder-cn/projects`;
+//! - the legacy `SharedClientCache/cache/db/local.db` SQLite store, whose
+//!   `chat_message` rows carry `token_info` JSON. 0.95.0 retired legacy SQLite
+//!   discovery, so `Lane::Database` is kept only for retained-DB compatibility.
 //!
 //! Both report a **cache-inclusive** prompt count, so the two arithmetic rules
 //! are the same in each lane: `input` is `prompt - cached` clamped at zero, and
-//! `cache_read` is `min(prompt, cached)`. `cache_write` and `reasoning` are
-//! never persisted by the app and stay zero rather than being inferred.
+//! `cache_read` is `min(prompt, cached)`. Gemini-style counters
+//! (`promptTokenCount` / `cachedContentTokenCount`) are split the same way, once,
+//! in `ingest`. A reported reasoning count is recorded as its own bucket and
+//! relies on the accounting layer, which already sums reasoning into its total,
+//! rather than being folded into `output` twice.
 //!
 //! Not implemented, and recorded as unsupported coverage rather than guessed:
 //!
+//! - Dynamic model slots (`dfmodel`, `gfmodel`, `qfmodel`). The model behind a
+//!   slot changes with every release, so those codes stay as recorded instead
+//!   of being mapped to a guessed display name.
 //! - the fork's per-source last-complete-snapshot cache with its length/mtime
 //!   and WAL fingerprints. A failed read here is a visible failure that keeps
 //!   the prior committed generation, which the runtime already guarantees; the
@@ -44,7 +50,6 @@ const MODEL_DISPLAY_NAMES: &[(&str, &str)] = &[
     ("dashscope_qmodel", "Qwen3.7-Plus"),
     ("dashscope_qwen3_coder", "Qwen3-Coder-Plus"),
     ("dashscope_qwen_max_latest", "Qwen3-Max"),
-    ("dfmodel", "DeepSeek-V4-Flash"),
     ("dmodel", "DeepSeek-V4-Pro"),
     ("efficient", "Efficient"),
     ("gm51model", "GLM-5.2"),
@@ -77,6 +82,7 @@ pub struct QodercnRow<'a> {
     pub prompt: u64,
     pub cached: u64,
     pub output: u64,
+    pub reasoning: u64,
     pub model: Option<&'a str>,
     /// A real path (JSONL `cwd`) or the legacy store's project name.
     pub workspace: Option<&'a str>,
@@ -132,6 +138,7 @@ impl QodercnReader {
             prompt: line.prompt,
             cached: line.cached,
             output: line.output,
+            reasoning: line.reasoning,
             model: line.model.as_deref(),
             workspace: line.workspace.as_deref(),
             created_at_ms: line.created_at_ms,
@@ -141,7 +148,7 @@ impl QodercnReader {
     pub fn ingest(&mut self, row: QodercnRow<'_>) -> Result<(), ReaderError> {
         // A plan-billed first-party row records credits and a context ratio but
         // no tokens, so an all-zero row is not measured zero usage.
-        if row.prompt == 0 && row.output == 0 {
+        if row.prompt == 0 && row.output == 0 && row.reasoning == 0 {
             return Ok(());
         }
         // The prompt count includes the cached part; split it so the two
@@ -186,7 +193,7 @@ impl QodercnReader {
                 output: row.output,
                 cache_read,
                 cache_write: 0,
-                reasoning: 0,
+                reasoning: row.reasoning,
             },
             cache_write_1h: 0,
             timestamp_ms: row.created_at_ms,
@@ -239,14 +246,42 @@ pub fn database_counters(token_info: &serde_json::Value) -> Result<(u64, u64, u6
 }
 
 /// Extract the usage counters from a transcript `message.usage` object.
+///
+/// Kept for callers that do not need the reasoning bucket; delegates to
+/// [`jsonl_counters_with_reasoning`] and drops it.
 pub fn jsonl_counters(usage: &serde_json::Value) -> Result<(u64, u64, u64), ReaderError> {
+    let (prompt, cached, output, _) = jsonl_counters_with_reasoning(usage)?;
+    Ok((prompt, cached, output))
+}
+
+/// Extract the usage counters from a transcript `message.usage` object,
+/// including the reasoning bucket.
+///
+/// Both lanes report a cache-inclusive prompt count, so the caller splits
+/// `prompt_total - cached` exactly once. Two spellings are accepted because the
+/// stream parser emits both: the Claude-compatible snake_case keys and
+/// Gemini-style camelCase counts.
+pub fn jsonl_counters_with_reasoning(
+    usage: &serde_json::Value,
+) -> Result<(u64, u64, u64, u64), ReaderError> {
     let Some(object) = usage.as_object() else {
         return Err(ReaderError::InvalidRecord);
     };
+    let reasoning = numeric(object.get("reasoning_tokens"))?
+        .or(numeric(object.get("thoughtsTokenCount"))?)
+        .unwrap_or(0);
+
+    if let Some(prompt_total) = numeric(object.get("promptTokenCount"))? {
+        // Gemini-style: the prompt count already contains the cached part.
+        let cached = numeric(object.get("cachedContentTokenCount"))?.unwrap_or(0);
+        let output = numeric(object.get("candidatesTokenCount"))?.unwrap_or(0);
+        return Ok((prompt_total, cached, output, reasoning));
+    }
+
     let prompt = numeric(object.get("input_tokens"))?.ok_or(ReaderError::InvalidRecord)?;
     let cached = numeric(object.get("cache_read_input_tokens"))?.unwrap_or(0);
     let output = numeric(object.get("output_tokens"))?.ok_or(ReaderError::InvalidRecord)?;
-    Ok((prompt, cached, output))
+    Ok((prompt, cached, output, reasoning))
 }
 
 /// The app's display name for an internal model code.
@@ -355,7 +390,7 @@ pub fn parse_transcript_line(line: &[u8]) -> Result<Option<TranscriptUsage>, Rea
     else {
         return Ok(None);
     };
-    let (prompt, cached, output) = jsonl_counters(usage)?;
+    let (prompt, cached, output, reasoning) = jsonl_counters_with_reasoning(usage)?;
     Ok(Some(TranscriptUsage {
         session_id: object
             .get("sessionId")
@@ -382,6 +417,7 @@ pub fn parse_transcript_line(line: &[u8]) -> Result<Option<TranscriptUsage>, Rea
         prompt,
         cached,
         output,
+        reasoning,
     }))
 }
 
@@ -395,4 +431,5 @@ pub struct TranscriptUsage {
     pub prompt: u64,
     pub cached: u64,
     pub output: u64,
+    pub reasoning: u64,
 }

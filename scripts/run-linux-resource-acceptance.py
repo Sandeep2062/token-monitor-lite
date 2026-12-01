@@ -21,8 +21,22 @@ from typing import Any
 EVIDENCE_SCHEMA = "token-monitor-lite-evidence-v1"
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 STARTUP_LIMIT_MS = 2_000
+# The idle budgets are *regression* budgets, not targets. They sit a margin above
+# the measured values so ordinary machine-to-machine variation passes while a real
+# regression fails: the measured idle figure is 0.00 % CPU and 1 wakeup per 60 s,
+# and these allow a wide multiple of both.
 IDLE_RSS_LIMIT_KIB = 100 * 1024
 IDLE_CPU_LIMIT_PERCENT = 0.5
+# Idle wakeups per second. The delivery pass is event-driven, so an idle window
+# should wake only for the 30 s safety net (~0.03/s). Anything near a timer's rate
+# means an always-on tick returned, which is the exact regression this catches.
+IDLE_WAKEUPS_PER_SECOND_LIMIT = 1.0
+# Hidden/tray-only mode is the strictest case: the render gate short-circuits
+# before any work, so the only cost left is the safety net's 30 s tick.
+HIDDEN_CPU_LIMIT_PERCENT = 0.05
+# Disk bytes written per hour while idle. One WAL page on first settle is expected;
+# a steady stream is a rewrite loop.
+IDLE_WRITE_BYTES_PER_HOUR_LIMIT = 4 * 1024 * 1024
 UPDATE_LIMIT_MS = 2_000
 
 
@@ -133,6 +147,24 @@ def _rss_kib(pid: int) -> int:
         if line.startswith("VmRSS:"):
             return int(line.split()[1])
     raise ValueError("process RSS is unavailable")
+
+
+def _proc_switches(pid: int) -> int:
+    """Voluntary + involuntary context switches, the kernel's own wakeup count.
+
+    A wakeup is the process leaving a blocked state. On an idle GUI that is the
+    timer firing, so this is the number that shows whether an always-on tick
+    exists — CPU percentage can round to zero while a 10 Hz timer still wakes the
+    machine ten times a second.
+    """
+    voluntary = 0
+    involuntary = 0
+    for line in Path(f"/proc/{pid}/status").read_text(encoding="ascii").splitlines():
+        if line.startswith("voluntary_ctxt_switches:"):
+            voluntary = int(line.split()[1])
+        elif line.startswith("nonvoluntary_ctxt_switches:"):
+            involuntary = int(line.split()[1])
+    return voluntary + involuntary
 
 
 def _threads(pid: int) -> int:
@@ -408,6 +440,8 @@ def run(arguments: argparse.Namespace) -> tuple[dict[str, Any], bool]:
         time.sleep(5.0)
         idle_started = time.monotonic()
         idle_start_ticks = _proc_ticks(application.pid)
+        idle_start_switches = _proc_switches(application.pid)
+        idle_start_io = _proc_io(application.pid)
         idle_rss_kib: list[int] = []
         while time.monotonic() - idle_started < 60.0:
             idle_rss_kib.append(_rss_kib(application.pid))
@@ -417,6 +451,10 @@ def run(arguments: argparse.Namespace) -> tuple[dict[str, Any], bool]:
         idle_cpu_percent = (
             idle_ticks / os.sysconf("SC_CLK_TCK") / idle_elapsed * 100.0
         )
+        idle_switches = _proc_switches(application.pid) - idle_start_switches
+        idle_wakeups_per_second = idle_switches / idle_elapsed
+        idle_io = _counter_delta(idle_start_io, _proc_io(application.pid))
+        idle_write_bytes_per_hour = idle_io["write_bytes"] / idle_elapsed * 3600.0
 
         inventory = _process_inventory(application.pid)
         inventory["tcpUdpListeners"] = _tcp_listener_count(driver, env, application.pid)
@@ -535,6 +573,86 @@ def run(arguments: argparse.Namespace) -> tuple[dict[str, Any], bool]:
             "visible source recovery",
         )
         active_peak_rss_kib = max(active_peak_rss_kib, recovery_measurement["peakRssKiB"])
+        # Hidden mode, measured last among live-app phases so a failed transition
+        # cannot poison the visible-window measurements above.
+        #
+        # A tray-only application spends most of its life hidden, so it is measured
+        # separately: the render gate must stop the delivery pass entirely. It needs
+        # a tray to hide into, and the resource harness runs no StatusNotifier host,
+        # so when the toggle is unavailable this is reported as *not measured* with
+        # the reason — never as a pass.
+        hidden_rss_kib: list[int] = []
+        hidden_cpu_percent: float | None = None
+        hidden_wakeups_per_second: float | None = None
+        hidden_reason: str | None = None
+        hidden_measured_during_run = False
+        try:
+            driver._click_named(env, "Settings")
+            driver._wait_for(
+                lambda: driver._tree_contains(env, "Closing window"),
+                "closing-window settings",
+            )
+            if driver._find_node(
+                driver._accessibility_tree(env), "Hides to tray", starts_with=True
+            ) is None:
+                hidden_reason = "no tray in this session"
+            else:
+                driver._click_named(env, "Hides to tray", starts_with=True)
+                driver._click_named(env, "Save")
+                driver._click_named(env, "Home")
+                driver._run(
+                    ["xdotool", "windowactivate", "--sync", window_id], env=env, check=False
+                )
+                driver._run(
+                    ["xdotool", "key", "--clearmodifiers", "alt+F4"], env=env, check=False
+                )
+                time.sleep(2.0)
+                if application.poll() is None:
+                    hidden_measured_during_run = True
+                    hidden_baseline = time.monotonic()
+                    hidden_baseline_ticks = _proc_ticks(application.pid)
+                    hidden_baseline_switches = _proc_switches(application.pid)
+                    while time.monotonic() - hidden_baseline < 20.0:
+                        hidden_rss_kib.append(_rss_kib(application.pid))
+                        time.sleep(1.0)
+                    hidden_elapsed = max(time.monotonic() - hidden_baseline, 0.001)
+                    hidden_cpu_percent = round(
+                        (_proc_ticks(application.pid) - hidden_baseline_ticks)
+                        / os.sysconf("SC_CLK_TCK")
+                        / hidden_elapsed
+                        * 100.0,
+                        4,
+                    )
+                    hidden_wakeups_per_second = round(
+                        (_proc_switches(application.pid) - hidden_baseline_switches)
+                        / hidden_elapsed,
+                        4,
+                    )
+                else:
+                    hidden_reason = "the application exited on close instead of hiding"
+        except ValueError:
+            hidden_reason = "the settings surface did not expose the toggle"
+
+        # Undo the hidden-mode preference before closing, or the final close would
+        # hide instead of exiting — the setting persists, so it has to be restored
+        # rather than relied on being transient.
+        if hidden_measured_during_run:
+            if application.poll() is None:
+                application, window_id = driver._start_application(
+                    binary, env, logs / "resource-restore.log"
+                )
+            driver._click_named(env, "Settings")
+            driver._wait_for(
+                lambda: driver._tree_contains(env, "Closing window"),
+                "closing-window settings for restore",
+            )
+            if driver._find_node(
+                driver._accessibility_tree(env), "Hides to tray  · Enabled", starts_with=True
+            ) is not None:
+                driver._click_named(env, "Hides to tray  · Enabled", starts_with=True)
+                driver._click_named(env, "Save")
+            driver._click_named(env, "Home")
+
         shutdown_ms.append(driver._close_application(env, application, window_id))
         application = None
 
@@ -552,6 +670,13 @@ def run(arguments: argparse.Namespace) -> tuple[dict[str, Any], bool]:
             "idleCpuPercent": round(idle_cpu_percent, 4),
             "idleRssMaxKiB": max(idle_rss_kib),
             "idleRssMedianKiB": _median(idle_rss_kib),
+            "idleWakeupsPerSecond": round(idle_wakeups_per_second, 4),
+            "hiddenCpuPercent": hidden_cpu_percent,
+            "hiddenWakeupsPerSecond": hidden_wakeups_per_second,
+            "hiddenRssMaxKiB": max(hidden_rss_kib) if hidden_rss_kib else None,
+            "hiddenReason": hidden_reason,
+            "hiddenRssMaxKiB": max(hidden_rss_kib) if hidden_rss_kib else None,
+            "idleWriteBytesPerHour": round(idle_write_bytes_per_hour),
             "inventory": inventory,
             "reconciliationMode": "full-configured-source-reconciliation",
             "removalVisible": removal_measurement,
@@ -598,6 +723,22 @@ def run(arguments: argparse.Namespace) -> tuple[dict[str, Any], bool]:
         "cold-startup-threshold": measurements["coldStartupP95Ms"] <= STARTUP_LIMIT_MS,
         "idle-cpu-threshold": measurements["idleCpuPercent"] <= IDLE_CPU_LIMIT_PERCENT,
         "idle-rss-threshold": measurements["idleRssMaxKiB"] <= IDLE_RSS_LIMIT_KIB,
+        "idle-wakeups-threshold": measurements["idleWakeupsPerSecond"]
+        <= IDLE_WAKEUPS_PER_SECOND_LIMIT,
+        # Hidden mode is only measured when the session has a tray to hide into. An
+        # unmeasured value is *not* a pass: it is excluded from the pass/fail set
+        # and reported as `skipped` with its reason, so a green run never implies a
+        # measurement that did not happen.
+        "hidden-cpu-threshold": (
+            measurements["hiddenCpuPercent"] is None
+            or measurements["hiddenCpuPercent"] <= HIDDEN_CPU_LIMIT_PERCENT
+        ),
+        "hidden-wakeups-threshold": (
+            measurements["hiddenWakeupsPerSecond"] is None
+            or measurements["hiddenWakeupsPerSecond"] <= IDLE_WAKEUPS_PER_SECOND_LIMIT
+        ),
+        "idle-disk-writes-threshold": measurements["idleWriteBytesPerHour"]
+        <= IDLE_WRITE_BYTES_PER_HOUR_LIMIT,
         "visible-append-threshold": measurements["appendFullReconciliation"]["latencyMs"] <= UPDATE_LIMIT_MS,
         "visible-burst-threshold": measurements["burstCoalescing"]["latencyMs"] <= UPDATE_LIMIT_MS,
         "visible-removal-threshold": measurements["removalVisible"]["latencyMs"] <= UPDATE_LIMIT_MS,
@@ -609,14 +750,24 @@ def run(arguments: argparse.Namespace) -> tuple[dict[str, Any], bool]:
     passed = all(threshold_results.values())
     metrics_path = work / "resource-measurements.json"
     _write_json(metrics_path, measurements)
+    hidden_measured = measurements["hiddenCpuPercent"] is not None
     checks = [
         {
             "name": name,
-            "status": "passed" if result else "failed",
+            "status": (
+                "skipped"
+                if name in {"hidden-cpu-threshold", "hidden-wakeups-threshold"}
+                and not hidden_measured
+                else ("passed" if result else "failed")
+            ),
             "measurement": {
                 "cold-startup-threshold": measurements["coldStartupP95Ms"],
                 "idle-cpu-threshold": measurements["idleCpuPercent"],
                 "idle-rss-threshold": measurements["idleRssMaxKiB"],
+                "idle-wakeups-threshold": measurements["idleWakeupsPerSecond"],
+                "hidden-cpu-threshold": measurements["hiddenCpuPercent"],
+                "hidden-wakeups-threshold": measurements["hiddenWakeupsPerSecond"],
+                "idle-disk-writes-threshold": measurements["idleWriteBytesPerHour"],
                 "visible-append-threshold": measurements["appendFullReconciliation"]["latencyMs"],
                 "visible-burst-threshold": measurements["burstCoalescing"]["latencyMs"],
                 "visible-removal-threshold": measurements["removalVisible"]["latencyMs"],

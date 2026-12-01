@@ -101,8 +101,8 @@ fn client_id_is_part_of_the_session_partition() {
 #[test]
 fn catalogs_keep_pinned_order_defaults_and_provider_labels() {
     let data = catalog::load().unwrap();
-    assert_eq!(data.clients.len(), 53);
-    assert_eq!(data.providers.len(), 34);
+    assert_eq!(data.clients.len(), 54);
+    assert_eq!(data.providers.len(), 35);
     assert_eq!(data.clients.first().unwrap().id, "claude");
     assert_eq!(data.clients.last().unwrap().id, "roocode");
     let off: Vec<_> = data
@@ -111,7 +111,8 @@ fn catalogs_keep_pinned_order_defaults_and_provider_labels() {
         .filter(|c| !c.default_tracked)
         .map(|c| c.id.as_str())
         .collect();
-    assert_eq!(off, ["catpaw", "qodercn"]);
+    // 0.95.0 promoted `qodercn` to default-tracked; only `catpaw` stays opt-in.
+    assert_eq!(off, ["catpaw"]);
     let forks: Vec<_> = data
         .clients
         .iter()

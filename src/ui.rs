@@ -8,9 +8,10 @@ use crate::analytics::{
     DayState, UsagePeriod, daily_series, model_breakdown, monthly_rollups, period_totals,
 };
 use crate::application::{
-    ApplicationNotice, ApplicationSnapshot, CredentialAvailability, SettingsDraft, SettingsView,
-    SourceChoice,
+    ApplicationCommand, ApplicationNotice, ApplicationSnapshot, CredentialAvailability,
+    ProviderCredentialEntry, SettingsDraft, SettingsView, SourceChoice,
 };
+use crate::credentials::CredentialMaterial;
 use crate::pricing::{CostEstimate, PricingCatalog, estimate};
 use crate::runtime::{MonitorSnapshot, SourceHealthStatus, WatchStatus};
 use crate::sources::{SourceFormat, SourceId};
@@ -42,6 +43,12 @@ pub struct SessionIdentity {
 pub struct SessionRow {
     pub identity: SessionIdentity,
     pub selection_key: String,
+    /// The resolved display title, empty when none is known or titles are hidden.
+    pub title: String,
+    /// The project label, empty when unknown.
+    pub project: String,
+    /// The relationship group, empty when the session stands alone.
+    pub group: String,
     pub last_activity: String,
     pub input: String,
     pub output: String,
@@ -64,6 +71,11 @@ pub enum SourceSeverity {
 pub struct SourceHealthRow {
     pub name: String,
     pub format: String,
+    /// The client, so a row identifies itself without its path.
+    pub client: String,
+    /// `detected`, `missing`, `unavailable` or `not-applicable`: whether the store
+    /// was found, which is a different question from what reading it returned.
+    pub availability: String,
     pub status: String,
     pub detail: String,
     pub severity: SourceSeverity,
@@ -117,7 +129,7 @@ pub struct ImportReportRow {
     pub records: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SettingsPresentation {
     pub revision: u64,
     pub committed_timezone: String,
@@ -151,6 +163,65 @@ pub struct SettingsPresentation {
     /// Unreadable fields found in the settings file, so the UI can say it is
     /// using a default rather than implying the file agreed.
     pub settings_warnings: String,
+    /// The providers a credential can be entered for, in catalog order.
+    pub limit_providers: Vec<LimitCredentialProviderRow>,
+    /// Which provider's credential fields are shown.
+    pub selected_limit_provider: String,
+    /// The selected provider's credential fields, with unsaved drafts only.
+    pub limit_credential_fields: Vec<LimitCredentialFieldRow>,
+    /// Non-secret choices for the selected provider, with the draft ticked.
+    pub limit_setting_options: Vec<LimitSettingOptionRow>,
+    pub volcengine_region_draft: String,
+    pub volcengine_agent_region_draft: String,
+    /// The last credential save or clear, in words.
+    pub limit_credential_notice: String,
+    /// Whether a non-empty draft or a changed setting exists to save.
+    pub limit_credential_save_enabled: bool,
+    /// Whether anything is configured that a clear could remove.
+    pub limit_credential_clear_enabled: bool,
+
+    // --- Main: Home modules and display currency ---
+    pub home_module_rows: Vec<HomeModuleRow>,
+    pub currency_rate_mode_options: Vec<ChoiceRow>,
+    /// The manual rate for the selected currency, or empty when none is set.
+    pub currency_rate_draft: String,
+    /// The effective rate and its source, in words.
+    pub currency_rate_summary: String,
+    pub unit_options: Vec<ChoiceRow>,
+    pub unit_summary: String,
+
+    // --- Window ---
+    pub window_behavior_options: Vec<ChoiceRow>,
+    pub tray_mode: bool,
+    pub tray_content_options: Vec<ChoiceRow>,
+    pub background_opacity: i32,
+
+    // --- Appearance: custom colours ---
+    pub color_rows: Vec<ColorRow>,
+
+    // --- Collection: aliases and custom pricing ---
+    pub alias_grouping_options: Vec<ChoiceRow>,
+    pub alias_rows: Vec<AliasRow>,
+    pub custom_price_rows: Vec<CustomPriceRow>,
+
+    // --- Limits ---
+    pub limits_enabled: bool,
+    pub limits_refresh_mode_options: Vec<ChoiceRow>,
+    pub limits_refresh_ms: u64,
+    pub show_limit_used: bool,
+    pub mask_limit_emails: bool,
+
+    // --- Subscriptions ---
+    pub subscription_rows: Vec<SubscriptionRow>,
+
+    // --- OS integration ---
+    pub start_at_login: bool,
+    /// Whether the OS reflects the stored intent; false when a write failed.
+    pub start_at_login_applied: bool,
+    /// The stored chord, or empty when unset.
+    pub window_shortcut: String,
+    /// Why a chord could not be registered, or empty.
+    pub window_shortcut_notice: String,
 }
 
 impl Default for SettingsPresentation {
@@ -170,6 +241,9 @@ impl Default for SettingsPresentation {
                     export_folder: None,
                     export_interval_seconds: crate::export::schedule::DEFAULT_INTERVAL_SECONDS,
                     appearance: crate::settings::SettingsValues::default(),
+                    hidden_home_modules: Vec::new(),
+                    limit_providers: None,
+                    provider_settings: crate::config::ProviderLimitsSettings::default(),
                 },
                 None,
             ),
@@ -195,6 +269,43 @@ impl Default for SettingsPresentation {
             currency_summary: String::new(),
             language_summary: String::new(),
             settings_warnings: String::new(),
+            limit_providers: Vec::new(),
+            selected_limit_provider: "zai".to_owned(),
+            limit_credential_fields: Vec::new(),
+            limit_setting_options: Vec::new(),
+            volcengine_region_draft: crate::config::ProviderLimitsSettings::default()
+                .volcengine_region,
+            volcengine_agent_region_draft: crate::config::ProviderLimitsSettings::default()
+                .volcengine_agent_region,
+            limit_credential_notice: String::new(),
+            limit_credential_save_enabled: false,
+            limit_credential_clear_enabled: false,
+            home_module_rows: home_module_rows(&crate::settings::HomeModule::DEFAULT, &[]),
+            currency_rate_mode_options: rate_mode_options(crate::settings::RateMode::Auto),
+            currency_rate_draft: String::new(),
+            currency_rate_summary: String::new(),
+            unit_options: unit_options(crate::settings::TokenUnits::Western),
+            unit_summary: String::new(),
+            window_behavior_options: window_behavior_options(
+                crate::settings::WindowBehavior::Floating,
+            ),
+            tray_mode: false,
+            tray_content_options: tray_content_options(crate::settings::TrayContent::Tokens),
+            background_opacity: i32::from(crate::settings::DEFAULT_BACKGROUND_OPACITY),
+            color_rows: color_rows(&crate::settings::ThemeColors::default()),
+            alias_grouping_options: alias_grouping_options(crate::settings::AliasGrouping::Off),
+            alias_rows: Vec::new(),
+            custom_price_rows: Vec::new(),
+            limits_enabled: true,
+            limits_refresh_mode_options: refresh_mode_options(crate::limits::RefreshMode::Fixed),
+            limits_refresh_ms: crate::settings::DEFAULT_LIMITS_REFRESH_MS,
+            show_limit_used: false,
+            mask_limit_emails: false,
+            subscription_rows: Vec::new(),
+            start_at_login: false,
+            start_at_login_applied: false,
+            window_shortcut: String::new(),
+            window_shortcut_notice: String::new(),
         }
     }
 }
@@ -251,6 +362,11 @@ pub struct MonthRow {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrendsPresentation {
     pub headline: String,
+    /// Generation speed over the window, or a reason there is no reading.
+    ///
+    /// Derived from summed timed-output counters, never from a per-day average of
+    /// rates: see `history::daily::Speed`.
+    pub speed: String,
     pub rows: Vec<TrendRow>,
     /// Monthly rollups, oldest first.
     pub months: Vec<MonthRow>,
@@ -284,6 +400,37 @@ pub struct AppearancePresentation {
     pub reduced_motion: bool,
     pub language: crate::settings::Language,
     pub currency: crate::currency::Currency,
+}
+
+/// Committed window lifecycle settings, as `main.rs` needs them.
+///
+/// Kept apart from [`AppearancePresentation`] because these change the OS window
+/// (stacking, size, tray) rather than the palette, and because `main.rs` applies
+/// them through the platform layer, not through a Slint property alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowPresentation {
+    pub behavior: crate::settings::WindowBehavior,
+    pub tray_mode: bool,
+    pub tray_content: crate::settings::TrayContent,
+    pub close_to_tray: bool,
+    /// Logical size before scale, from the Slint `preferred-width`/`height`.
+    pub logical_size: (u32, u32),
+    pub scale: f32,
+    pub hidden_by_user: bool,
+}
+
+impl Default for WindowPresentation {
+    fn default() -> Self {
+        Self {
+            behavior: crate::settings::WindowBehavior::Floating,
+            tray_mode: false,
+            tray_content: crate::settings::TrayContent::Tokens,
+            close_to_tray: false,
+            logical_size: (1180, 760),
+            scale: 1.0,
+            hidden_by_user: false,
+        }
+    }
 }
 
 impl Default for AppearancePresentation {
@@ -401,6 +548,367 @@ fn currency_options(current: crate::currency::Currency) -> Vec<ChoiceRow> {
         selected: currency == current,
     })
     .collect()
+}
+
+/// One Home module row: its id, its label, and whether it is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeModuleRow {
+    pub id: String,
+    pub label: String,
+    pub visible: bool,
+    /// Position in the order, 1-based, so the user can see and reason about it.
+    pub position: usize,
+}
+
+/// One custom colour override row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColorRow {
+    pub key: String,
+    pub label: String,
+    /// The effective hex, showing the reference default when unset.
+    pub value: String,
+    /// Whether this is an override rather than the default.
+    pub overridden: bool,
+}
+
+/// One model alias row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AliasRow {
+    pub alias: String,
+    pub canonical: String,
+}
+
+/// One custom pricing row, with the numbers pre-formatted for display.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomPriceRow {
+    pub model: String,
+    pub input: String,
+    pub output: String,
+    pub cache_read: String,
+    pub cache_write: String,
+}
+
+/// One subscription row, with the amount already formatted in its own currency.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscriptionRow {
+    pub id: String,
+    pub provider: String,
+    pub kind: String,
+    pub plan: String,
+    pub amount: String,
+    pub cadence: String,
+    pub renews: String,
+}
+
+fn home_module_label(module: crate::settings::HomeModule) -> &'static str {
+    use crate::settings::HomeModule;
+    match module {
+        HomeModule::Limits => "Limits",
+        HomeModule::Tool => "Tools",
+        HomeModule::Model => "Models",
+        HomeModule::Session => "Sessions",
+        HomeModule::Device => "Devices",
+        HomeModule::Trends => "Trends",
+    }
+}
+
+/// The reference's default palette, so an unset override shows what is in effect.
+fn default_theme_color(key: &str) -> &'static str {
+    match key {
+        "accent" => "#b7ead4",
+        "chart" => "#73bdf5",
+        "bg" => "#303438",
+        "text" => "#eef5fb",
+        "muted" => "#a3adbb",
+        _ => "#000000",
+    }
+}
+
+fn color_label(key: &str) -> &'static str {
+    match key {
+        "accent" => "Accent",
+        "chart" => "Chart",
+        "bg" => "Background",
+        "text" => "Text",
+        "muted" => "Muted text",
+        _ => "Colour",
+    }
+}
+
+fn rate_mode_options(current: crate::settings::RateMode) -> Vec<ChoiceRow> {
+    use crate::settings::RateMode;
+    RateMode::ALL
+        .into_iter()
+        .map(|mode| ChoiceRow {
+            value: mode.wire().to_owned(),
+            label: match mode {
+                RateMode::Auto => "Auto rate",
+                RateMode::Manual => "Manual rate",
+            }
+            .to_owned(),
+            selected: mode == current,
+        })
+        .collect()
+}
+
+fn unit_options(current: crate::settings::TokenUnits) -> Vec<ChoiceRow> {
+    use crate::settings::TokenUnits;
+    TokenUnits::ALL
+        .into_iter()
+        .map(|units| ChoiceRow {
+            value: units.wire().to_owned(),
+            label: match units {
+                TokenUnits::Western => "Western (1.2M)",
+                TokenUnits::Localized => "Localized units",
+            }
+            .to_owned(),
+            selected: units == current,
+        })
+        .collect()
+}
+
+fn window_behavior_options(current: crate::settings::WindowBehavior) -> Vec<ChoiceRow> {
+    use crate::settings::WindowBehavior;
+    WindowBehavior::ALL
+        .into_iter()
+        .map(|behavior| ChoiceRow {
+            value: behavior.wire().to_owned(),
+            label: match behavior {
+                WindowBehavior::Floating => "Float above other apps",
+                WindowBehavior::Normal => "Normal window",
+                WindowBehavior::Desktop => "Desktop pinned",
+            }
+            .to_owned(),
+            selected: behavior == current,
+        })
+        .collect()
+}
+
+fn tray_content_options(current: crate::settings::TrayContent) -> Vec<ChoiceRow> {
+    use crate::settings::TrayContent;
+    TrayContent::ALL
+        .into_iter()
+        .map(|content| ChoiceRow {
+            value: content.wire().to_owned(),
+            label: tray_content_label(content).to_owned(),
+            selected: content == current,
+        })
+        .collect()
+}
+
+fn tray_content_label(content: crate::settings::TrayContent) -> &'static str {
+    use crate::settings::TrayContent;
+    match content {
+        TrayContent::Tokens => "Today's tokens",
+        TrayContent::Cost => "Today's cost",
+        TrayContent::Both => "Today's tokens and cost",
+        TrayContent::TokensMonth => "This month's tokens",
+        TrayContent::CostMonth => "This month's cost",
+        TrayContent::BothMonth => "This month's tokens and cost",
+        TrayContent::TokensAll => "All-time tokens",
+        TrayContent::CostAll => "All-time cost",
+        TrayContent::BothAll => "All-time tokens and cost",
+        TrayContent::LimitsAllSessions => "Limits and live sessions",
+        TrayContent::LiveTokenRate => "Live token rate",
+        TrayContent::Bars => "Usage bars",
+        TrayContent::BarsSession => "Session bars",
+        TrayContent::BarsWeekly => "Weekly bars",
+        TrayContent::BarsAllSessions => "All-session bars",
+        TrayContent::Icon => "Icon only",
+        TrayContent::Custom => "Custom layout",
+    }
+}
+
+fn alias_grouping_options(current: crate::settings::AliasGrouping) -> Vec<ChoiceRow> {
+    use crate::settings::AliasGrouping;
+    AliasGrouping::ALL
+        .into_iter()
+        .map(|grouping| ChoiceRow {
+            value: grouping.wire().to_owned(),
+            label: match grouping {
+                AliasGrouping::Off => "Off",
+                AliasGrouping::Duplicates => "Group duplicates",
+                AliasGrouping::Prefix => "Group by prefix",
+            }
+            .to_owned(),
+            selected: grouping == current,
+        })
+        .collect()
+}
+
+fn refresh_mode_options(current: crate::limits::RefreshMode) -> Vec<ChoiceRow> {
+    use crate::limits::RefreshMode;
+    RefreshMode::ALL
+        .into_iter()
+        .map(|mode| ChoiceRow {
+            value: mode.wire().to_owned(),
+            label: match mode {
+                RefreshMode::Fixed => "Fixed interval",
+                RefreshMode::Adaptive => "Adaptive to usage",
+            }
+            .to_owned(),
+            selected: mode == current,
+        })
+        .collect()
+}
+
+/// Replace (or add) one currency's manual rate.
+fn set_rate(rates: &mut Vec<(String, f64)>, code: &str, rate: f64) {
+    if let Some(existing) = rates.iter_mut().find(|(key, _)| key == code) {
+        existing.1 = rate;
+    } else {
+        rates.push((code.to_owned(), rate));
+        rates.sort_by(|left, right| left.0.cmp(&right.0));
+    }
+}
+
+/// What the display rate currently is, and where it came from.
+fn currency_rate_summary(
+    currency: crate::currency::Currency,
+    mode: crate::settings::RateMode,
+    rates: &[(String, f64)],
+    draft: Option<&str>,
+) -> String {
+    if currency == crate::currency::Currency::Usd {
+        // USD is the base: its rate is 1 by definition and is not overridable.
+        return "USD is the base currency · rate 1".to_owned();
+    }
+    let code = currency.code();
+    let stored = rates
+        .iter()
+        .find(|(key, _)| key == code)
+        .map(|(_, rate)| *rate);
+    match mode {
+        crate::settings::RateMode::Auto => {
+            let rate = stored.unwrap_or_else(|| currency.per_usd());
+            format!("Automatic rate · 1 USD = {rate:.4} {code}")
+        }
+        crate::settings::RateMode::Manual => {
+            let typed = draft
+                .and_then(|value| crate::currency::parse_rate_override(code, value))
+                .or(stored);
+            match typed {
+                Some(rate) => format!("Manual rate · 1 USD = {rate:.4} {code}"),
+                None => format!("Manual rate · enter how many {code} one USD buys"),
+            }
+        }
+    }
+}
+
+fn home_module_rows(
+    modules: &[crate::settings::HomeModule],
+    hidden: &[crate::settings::HomeModule],
+) -> Vec<HomeModuleRow> {
+    modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| HomeModuleRow {
+            id: module.id().to_owned(),
+            label: home_module_label(*module).to_owned(),
+            visible: !hidden.contains(module),
+            position: index + 1,
+        })
+        .collect()
+}
+
+fn color_rows(colors: &crate::settings::ThemeColors) -> Vec<ColorRow> {
+    crate::settings::ThemeColors::KEYS
+        .iter()
+        .map(|key| {
+            let overridden = colors.get(key).is_some();
+            ColorRow {
+                key: (*key).to_owned(),
+                label: color_label(key).to_owned(),
+                value: colors
+                    .get(key)
+                    .unwrap_or_else(|| default_theme_color(key))
+                    .to_owned(),
+                overridden,
+            }
+        })
+        .collect()
+}
+
+fn alias_rows(aliases: &[(String, String)]) -> Vec<AliasRow> {
+    aliases
+        .iter()
+        .map(|(alias, canonical)| AliasRow {
+            alias: alias.clone(),
+            canonical: canonical.clone(),
+        })
+        .collect()
+}
+
+fn custom_price_rows(prices: &[crate::settings::CustomPrice]) -> Vec<CustomPriceRow> {
+    let show = |value: Option<f64>| match value {
+        Some(number) => crate::export::csv::format_usd((number * 1_000_000_000.0) as i128),
+        // An absent price is "not set", not zero — the distinction the reference
+        // keeps between `undefined` and an explicit `0`.
+        None => String::new(),
+    };
+    prices
+        .iter()
+        .map(|price| CustomPriceRow {
+            model: price.model_id.clone(),
+            input: show(price.input_per_m),
+            output: show(price.output_per_m),
+            cache_read: show(price.cache_read_per_m),
+            cache_write: show(price.cache_write_per_m),
+        })
+        .collect()
+}
+
+fn subscription_rows(
+    subscriptions: &[crate::settings::Subscription],
+    currency: crate::currency::Currency,
+) -> Vec<SubscriptionRow> {
+    subscriptions
+        .iter()
+        .map(|subscription| {
+            // The amount is stored in hundredths of its own currency, formatted in
+            // that currency; it is not converted to USD, because a subscription is
+            // a bill the user pays, not usage this app accounts for.
+            let code = crate::currency::Currency::parse(&subscription.currency).unwrap_or(currency);
+            let amount =
+                code.format_from_usd(subscription.amount_minor as f64 / 100.0 / code.per_usd());
+            let cadence = match subscription.interval {
+                crate::settings::BillingInterval::Month => "per month",
+                crate::settings::BillingInterval::Year => "per year",
+                crate::settings::BillingInterval::Week => "per week",
+            };
+            let cadence = if subscription.interval_count > 1 {
+                format!(
+                    "every {} {}",
+                    subscription.interval_count,
+                    match subscription.interval {
+                        crate::settings::BillingInterval::Month => "months",
+                        crate::settings::BillingInterval::Year => "years",
+                        crate::settings::BillingInterval::Week => "weeks",
+                    }
+                )
+            } else {
+                cadence.to_owned()
+            };
+            SubscriptionRow {
+                id: subscription.id.clone(),
+                provider: subscription.provider.clone(),
+                kind: match subscription.kind {
+                    crate::settings::SubscriptionKind::Subscription => "Plan",
+                    crate::settings::SubscriptionKind::Topup => "Top-ups",
+                }
+                .to_owned(),
+                plan: subscription.plan_name.clone(),
+                amount,
+                cadence,
+                renews: if subscription.auto_renew {
+                    "Renews automatically"
+                } else {
+                    "Does not renew"
+                }
+                .to_owned(),
+            }
+        })
+        .collect()
 }
 
 fn language_options(current: crate::settings::Language) -> Vec<ChoiceRow> {
@@ -538,9 +1046,11 @@ impl Default for UpdatePresentation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UiPresentation {
     pub generation: u64,
+    /// Committed window lifecycle settings for the platform layer.
+    pub window: WindowPresentation,
     /// Palette, density, motion and language, resolved from committed settings.
     pub appearance: AppearancePresentation,
     pub home: HomeSummary,
@@ -562,6 +1072,61 @@ pub struct UiPresentation {
     pub settings: SettingsPresentation,
     pub tray: TrayPresentation,
     pub quota: QuotaPresentation,
+}
+
+/// One provider a credential can be entered for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitCredentialProviderRow {
+    pub id: String,
+    pub label: String,
+    pub configured: bool,
+    pub selected: bool,
+}
+
+/// One credential field of the selected provider.
+///
+/// `draft_value` is only unsaved text typed in this session. It is never filled
+/// from the keyring, so a stored secret cannot reach the window.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LimitCredentialFieldRow {
+    pub logical_id: String,
+    pub label: String,
+    pub placeholder: String,
+    pub secret: bool,
+    pub configured: bool,
+    pub draft_value: String,
+}
+
+impl std::fmt::Debug for LimitCredentialFieldRow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the bytes: only whether something was typed.
+        let draft = if self.draft_value.is_empty() {
+            "[empty]"
+        } else {
+            "[redacted]"
+        };
+        formatter
+            .debug_struct("LimitCredentialFieldRow")
+            .field("logical_id", &self.logical_id)
+            .field("label", &self.label)
+            .field("placeholder", &self.placeholder)
+            .field("secret", &self.secret)
+            .field("configured", &self.configured)
+            .field("draft_value", &draft)
+            .finish()
+    }
+}
+
+/// One non-secret provider setting option (a region, a site, a variant).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitSettingOptionRow {
+    /// The settings key the choice writes, e.g. `zaiApiRegion`.
+    pub key: String,
+    /// The group and option in words, e.g. `Region · Global`.
+    pub label: String,
+    /// The wire value, e.g. `global`.
+    pub value: String,
+    pub selected: bool,
 }
 
 /// One provider's quota as Home renders it.
@@ -589,6 +1154,10 @@ pub struct QuotaWindow {
     pub amount: String,
     /// Reset time, or empty when the provider did not say.
     pub reset: String,
+    /// Whether the bar should be drawn. False for a balance, an unlimited
+    /// allowance, or a spend counter: a meter there would claim a denominator
+    /// the provider never sent.
+    pub show_meter: bool,
 }
 
 /// Home's quota bars.
@@ -660,6 +1229,26 @@ pub struct UiController {
     /// The last committed appearance, so a monitor-only update keeps painting
     /// with the settings the user actually saved.
     committed_appearance: crate::settings::SettingsValues,
+    /// The provider whose credential fields Settings shows.
+    selected_limit_provider: String,
+    /// Unsaved credential text, keyed by logical id. Never filled from the
+    /// keyring: a stored secret does not reach the window.
+    limit_credential_inputs: std::collections::BTreeMap<String, String>,
+    /// Unsaved non-secret provider settings, kept apart from the committed ones
+    /// so a save can send exactly what changed.
+    limit_settings_draft: Option<crate::config::ProviderLimitsSettings>,
+    /// Presentation metadata per session. Titles and project labels only; never a
+    /// transcript.
+    session_meta: SessionMetaIndex,
+    /// The manual rate text for the selected currency, as typed and unsaved.
+    currency_rate_draft: Option<String>,
+    /// Whether the user hid the window (tray toggle), so the render gate and the
+    /// close-request policy agree on the same state.
+    window_hidden_by_user: bool,
+    /// Whether the OS currently reflects start-at-login.
+    start_at_login_applied: bool,
+    /// Why the last shortcut registration failed, or empty.
+    window_shortcut_notice: String,
 }
 
 impl Default for UiController {
@@ -684,7 +1273,124 @@ impl Default for UiController {
             limits_updated_ms: None,
             export_notice: String::new(),
             committed_appearance: crate::settings::SettingsValues::default(),
+            // `zai` is the default selection: it is the first provider in the
+            // panel with a region choice, so the initial view is not empty.
+            selected_limit_provider: "zai".to_owned(),
+            limit_credential_inputs: std::collections::BTreeMap::new(),
+            limit_settings_draft: None,
+            session_meta: SessionMetaIndex::new(),
+            currency_rate_draft: None,
+            window_hidden_by_user: false,
+            start_at_login_applied: false,
+            window_shortcut_notice: String::new(),
         }
+    }
+}
+
+/// Presentation metadata for one session, resolved once per presentation so the
+/// row builder does not walk the caches per field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionMeta {
+    pub title: String,
+    pub project: String,
+    pub group: String,
+}
+
+/// The session metadata a view reads.
+///
+/// Holds only what is safe to cache: titles, project labels and relationship
+/// groups. A transcript never enters this struct — that is what keeps memory
+/// bounded, and it is why `SessionDetail` is composed because a person selected a
+/// session rather than held with the snapshot.
+#[derive(Debug, Default)]
+pub struct SessionMetaIndex {
+    entries: std::collections::BTreeMap<(String, String), SessionMeta>,
+    /// Sessions hidden from the list, so a grouped child can be collapsed.
+    hidden: std::collections::BTreeSet<(String, String)>,
+}
+
+impl SessionMetaIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&mut self, client: &str, session: &str, meta: SessionMeta) {
+        self.entries
+            .insert((client.to_owned(), session.to_owned()), meta);
+    }
+
+    pub fn lookup(&self, client: &str, session: &str) -> SessionMeta {
+        self.entries
+            .get(&(client.to_owned(), session.to_owned()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn hide(&mut self, client: &str, session: &str) {
+        self.hidden.insert((client.to_owned(), session.to_owned()));
+    }
+
+    /// Whether a session is suppressed from the list.
+    ///
+    /// Display hiding only: the session keeps its usage, its history and its
+    /// archive row. This is the "display hiding independent from sync consent"
+    /// rule — nothing here changes what is collected or stored.
+    pub fn is_hidden(&self, client: &str, session: &str) -> bool {
+        self.hidden
+            .contains(&(client.to_owned(), session.to_owned()))
+    }
+
+    /// Build the index from a metadata cache.
+    ///
+    /// Titles and projects come from `sessions::metadata`; relationships are
+    /// grouped once per client so a member's group is known without a search per
+    /// row.
+    pub fn from_cache(
+        cache: &crate::sessions::MetadataCache,
+        visibility: crate::sessions::TitleVisibility,
+        clients: &[&str],
+    ) -> Self {
+        let mut index = Self::new();
+        let mut groups = std::collections::BTreeMap::new();
+        for client in clients {
+            let relations = cache.relations(client);
+            if relations.is_empty() {
+                continue;
+            }
+            for (session, grouping) in crate::sessions::group_sessions(relations) {
+                groups.insert(((*client).to_owned(), session), grouping);
+            }
+        }
+        for ((client, session), _) in cache.titles_and_projects() {
+            let title = cache
+                .title(&client, &session)
+                .map(|title| visibility.display(Some(title), &session).to_owned())
+                .unwrap_or_default();
+            let project = cache
+                .project(&client, &session)
+                .filter(|project| !project.label.is_empty())
+                .map(|project| project.label.clone())
+                .unwrap_or_default();
+            let group = groups
+                .get(&(client.clone(), session.clone()))
+                .filter(|grouping| grouping.conflict.is_none())
+                .map(|grouping| grouping.group.clone())
+                .unwrap_or_default();
+            index.set(
+                &client,
+                &session,
+                SessionMeta {
+                    title,
+                    project,
+                    group,
+                },
+            );
+        }
+        index
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 
@@ -842,6 +1548,325 @@ impl UiController {
         }
     }
 
+    /// Move a Home module up or down in the shown order.
+    ///
+    /// Reordering is a draft edit like any other: nothing is saved until Save.
+    pub fn move_home_module(&mut self, id: &str, delta: i32) {
+        let Some(module) = crate::settings::HomeModule::parse(id) else {
+            return;
+        };
+        let Some(draft) = self.settings_draft.as_mut() else {
+            return;
+        };
+        let order = &mut draft.appearance.home_modules;
+        let Some(index) = order.iter().position(|item| *item == module) else {
+            return;
+        };
+        let target = index as i64 + i64::from(delta);
+        if target < 0 || target >= order.len() as i64 {
+            return;
+        }
+        let target = target as usize;
+        order.swap(index, target);
+    }
+
+    /// Show or hide a Home module.
+    pub fn toggle_home_module(&mut self, id: &str) {
+        let Some(module) = crate::settings::HomeModule::parse(id) else {
+            return;
+        };
+        let Some(draft) = self.settings_draft.as_mut() else {
+            return;
+        };
+        if let Some(index) = draft
+            .hidden_home_modules
+            .iter()
+            .position(|item| *item == module)
+        {
+            draft.hidden_home_modules.remove(index);
+        } else {
+            draft.hidden_home_modules.push(module);
+        }
+    }
+
+    /// Set the rate mode (auto or manual).
+    pub fn set_rate_mode(&mut self, value: &str) {
+        if let (Some(draft), Some(mode)) = (
+            self.settings_draft.as_mut(),
+            crate::settings::RateMode::parse(value),
+        ) {
+            draft.appearance.rate_mode = mode;
+        }
+    }
+
+    /// Type a manual rate. The text is kept as typed; only a valid positive number
+    /// is committed to the draft, so an unfinished entry does not clear a saved one.
+    pub fn set_currency_rate(&mut self, value: &str) {
+        self.currency_rate_draft = Some(value.to_owned());
+        let code = self
+            .settings_draft
+            .as_ref()
+            .map(|draft| draft.appearance.currency.code().to_owned());
+        let Some(code) = code else {
+            return;
+        };
+        let Some(rate) = crate::currency::parse_rate_override(&code, value) else {
+            return;
+        };
+        if !(crate::settings::MIN_RATE_OVERRIDE..=crate::settings::MAX_RATE_OVERRIDE)
+            .contains(&rate)
+        {
+            return;
+        }
+        if let Some(draft) = self.settings_draft.as_mut() {
+            set_rate(&mut draft.appearance.currency_rates, &code, rate);
+        }
+    }
+
+    pub fn set_units(&mut self, value: &str) {
+        if let (Some(draft), Some(units)) = (
+            self.settings_draft.as_mut(),
+            crate::settings::TokenUnits::parse(value),
+        ) {
+            draft.appearance.units = units;
+        }
+    }
+
+    pub fn set_window_behavior(&mut self, value: &str) {
+        if let (Some(draft), Some(behavior)) = (
+            self.settings_draft.as_mut(),
+            crate::settings::WindowBehavior::parse(value),
+        ) {
+            draft.appearance.window_behavior = behavior;
+        }
+    }
+
+    pub fn set_tray_mode(&mut self, enabled: bool) {
+        if let Some(draft) = self.settings_draft.as_mut() {
+            draft.appearance.tray_mode = enabled;
+        }
+    }
+
+    pub fn set_tray_content(&mut self, value: &str) {
+        if let (Some(draft), Some(content)) = (
+            self.settings_draft.as_mut(),
+            crate::settings::TrayContent::parse(value),
+        ) {
+            draft.appearance.tray_content = content;
+        }
+    }
+
+    /// Set the background-image opacity, clamped to 0–100.
+    pub fn set_background_opacity(&mut self, value: i32) {
+        if let Some(draft) = self.settings_draft.as_mut() {
+            draft.appearance.background_opacity = value.clamp(0, 100) as u8;
+        }
+    }
+
+    /// Set one custom colour. An invalid hex is ignored so a half-typed value
+    /// cannot clear a stored override; an empty value clears it.
+    pub fn set_theme_color(&mut self, key: &str, value: &str) {
+        let Some(draft) = self.settings_draft.as_mut() else {
+            return;
+        };
+        if value.trim().is_empty() {
+            draft.appearance.theme_colors.set(key, None);
+        } else if let Some(hex) = crate::settings::normalize_hex(value) {
+            draft.appearance.theme_colors.set(key, Some(&hex));
+        }
+    }
+
+    pub fn set_alias_grouping(&mut self, value: &str) {
+        if let (Some(draft), Some(grouping)) = (
+            self.settings_draft.as_mut(),
+            crate::settings::AliasGrouping::parse(value),
+        ) {
+            draft.appearance.alias_grouping = grouping;
+        }
+    }
+
+    /// Add or replace an alias.
+    ///
+    /// A pair the reference would reject (an alias that maps onto itself, or an
+    /// over-long id) is ignored, so the stored list only ever grows with valid rows.
+    pub fn add_model_alias(&mut self, alias: &str, canonical: &str) {
+        if !crate::settings::valid_alias(alias, canonical) {
+            return;
+        }
+        let alias = alias.trim().to_owned();
+        let canonical = canonical.trim().to_owned();
+        let Some(draft) = self.settings_draft.as_mut() else {
+            return;
+        };
+        let list = &mut draft.appearance.model_aliases;
+        if let Some(existing) = list.iter_mut().find(|(key, _)| key == &alias) {
+            existing.1 = canonical;
+        } else if list.len() < crate::settings::MAX_MODEL_ALIASES {
+            list.push((alias, canonical));
+            list.sort_by(|left, right| left.0.cmp(&right.0));
+        }
+    }
+
+    pub fn remove_model_alias(&mut self, alias: &str) {
+        let Some(draft) = self.settings_draft.as_mut() else {
+            return;
+        };
+        draft
+            .appearance
+            .model_aliases
+            .retain(|(key, _)| key != alias);
+    }
+
+    /// Add or replace a custom price. Invalid values are ignored.
+    pub fn add_custom_price(&mut self, model: &str, input: Option<f64>, output: Option<f64>) {
+        let Some(entry) = crate::settings::CustomPrice::new(model, input, output, None, None, None)
+        else {
+            return;
+        };
+        let Some(draft) = self.settings_draft.as_mut() else {
+            return;
+        };
+        let list = &mut draft.appearance.custom_pricing;
+        if let Some(existing) = list.iter_mut().find(|item| item.model_id == entry.model_id) {
+            *existing = entry;
+        } else {
+            list.push(entry);
+        }
+    }
+
+    pub fn remove_custom_price(&mut self, model: &str) {
+        let Some(draft) = self.settings_draft.as_mut() else {
+            return;
+        };
+        draft
+            .appearance
+            .custom_pricing
+            .retain(|item| item.model_id != model);
+    }
+
+    pub fn set_limits_enabled(&mut self, enabled: bool) {
+        if let Some(draft) = self.settings_draft.as_mut() {
+            draft.appearance.limits_enabled = enabled;
+        }
+    }
+
+    pub fn set_limits_refresh_mode(&mut self, value: &str) {
+        if let (Some(draft), Some(mode)) = (
+            self.settings_draft.as_mut(),
+            crate::limits::RefreshMode::parse(value),
+        ) {
+            draft.appearance.limits_refresh_mode = mode;
+        }
+    }
+
+    /// Set the probe interval in seconds, clamped by the reader the same way.
+    pub fn set_limits_refresh_seconds(&mut self, seconds: u64) {
+        if let Some(draft) = self.settings_draft.as_mut() {
+            draft.appearance.limits_refresh_ms = seconds.clamp(1, 86_400).saturating_mul(1_000);
+        }
+    }
+
+    pub fn set_show_limit_used(&mut self, enabled: bool) {
+        if let Some(draft) = self.settings_draft.as_mut() {
+            draft.appearance.show_limit_used = enabled;
+        }
+    }
+
+    pub fn set_mask_limit_emails(&mut self, enabled: bool) {
+        if let Some(draft) = self.settings_draft.as_mut() {
+            draft.appearance.mask_limit_emails = enabled;
+        }
+    }
+
+    /// Add or replace a subscription. A record without its anchor is ignored: a
+    /// recurring plan needs a start date, a top-up ledger needs at least one entry.
+    pub fn upsert_subscription(&mut self, subscription: crate::settings::Subscription) {
+        if subscription.provider.trim().is_empty() {
+            return;
+        }
+        match subscription.kind {
+            crate::settings::SubscriptionKind::Topup => {
+                if subscription.top_ups.is_empty() {
+                    return;
+                }
+            }
+            crate::settings::SubscriptionKind::Subscription => {
+                if subscription.start_date.len() != 10 {
+                    return;
+                }
+            }
+        }
+        let Some(draft) = self.settings_draft.as_mut() else {
+            return;
+        };
+        let list = &mut draft.appearance.subscriptions;
+        if let Some(existing) = list.iter_mut().find(|item| item.id == subscription.id) {
+            *existing = subscription;
+        } else {
+            list.push(subscription);
+        }
+    }
+
+    pub fn remove_subscription(&mut self, id: &str) {
+        let Some(draft) = self.settings_draft.as_mut() else {
+            return;
+        };
+        draft.appearance.subscriptions.retain(|item| item.id != id);
+    }
+
+    /// Record whether the window is hidden, so the next presentation gates
+    /// rendering on it.
+    pub fn set_window_hidden(&mut self, hidden: bool) {
+        self.window_hidden_by_user = hidden;
+    }
+
+    pub fn window_hidden(&self) -> bool {
+        self.window_hidden_by_user
+    }
+
+    /// Record what the OS actually did about start-at-login.
+    pub fn set_start_at_login_applied(&mut self, applied: bool) {
+        self.start_at_login_applied = applied;
+    }
+
+    /// Set the start-at-login intent in the draft.
+    pub fn set_start_at_login(&mut self, enabled: bool) {
+        if let Some(draft) = self.settings_draft.as_mut() {
+            draft.appearance.start_at_login = enabled;
+        }
+    }
+
+    /// Set the shortcut chord in the draft.
+    ///
+    /// An empty string clears it. A chord that does not parse leaves the draft
+    /// untouched and records why, so a half-typed chord does not clear a working
+    /// one or capture a wrong key.
+    pub fn set_window_shortcut(&mut self, value: &str) {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            if let Some(draft) = self.settings_draft.as_mut() {
+                draft.appearance.window_shortcut = None;
+            }
+            self.window_shortcut_notice.clear();
+            return;
+        }
+        match crate::window::Shortcut::parse(trimmed) {
+            Ok(shortcut) => {
+                if let Some(draft) = self.settings_draft.as_mut() {
+                    draft.appearance.window_shortcut = Some(shortcut);
+                }
+                self.window_shortcut_notice.clear();
+            }
+            Err(error) => {
+                self.window_shortcut_notice = error.to_string();
+            }
+        }
+    }
+
+    pub fn set_shortcut_notice(&mut self, notice: impl Into<String>) {
+        self.window_shortcut_notice = notice.into();
+    }
+
     /// The language the window should currently render in.
     ///
     /// Taken from the committed snapshot rather than the draft: a language change
@@ -972,6 +1997,146 @@ impl UiController {
         }
     }
 
+    /// The unsaved non-secret provider settings, on top of the committed ones.
+    pub(crate) fn limit_settings(&self) -> crate::config::ProviderLimitsSettings {
+        self.limit_settings_draft
+            .clone()
+            .unwrap_or_else(|| self.committed_provider_settings())
+    }
+
+    fn committed_provider_settings(&self) -> crate::config::ProviderLimitsSettings {
+        self.application_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.provider_settings.clone())
+            .unwrap_or_default()
+    }
+
+    /// Show one provider's credential fields, discarding unsaved text.
+    ///
+    /// The drafts are cleared so a half-typed secret for one provider can never
+    /// be saved against another.
+    pub fn select_limit_provider(&mut self, id: &str) {
+        if limit_provider_definition(id).is_none() {
+            return;
+        }
+        if self.selected_limit_provider != id {
+            self.selected_limit_provider.clear();
+            self.selected_limit_provider.push_str(id);
+            self.limit_credential_inputs.clear();
+            self.limit_settings_draft = None;
+        }
+    }
+
+    /// Record one unsaved credential field for the selected provider.
+    ///
+    /// A field that does not belong to the selected provider is ignored, so the
+    /// draft map can never claim another provider's keyring entry.
+    pub fn set_limit_credential_field(&mut self, logical_id: &str, value: &str) {
+        let Some(field) = limit_credential_field(&self.selected_limit_provider, logical_id) else {
+            return;
+        };
+        if value.is_empty() {
+            self.limit_credential_inputs.remove(field.logical_id);
+        } else {
+            self.limit_credential_inputs
+                .insert(field.logical_id.to_owned(), value.to_owned());
+        }
+    }
+
+    /// Record one unsaved non-secret provider setting.
+    pub fn set_limit_setting(&mut self, key: &str, value: &str) {
+        let mut settings = self.limit_settings();
+        match limit_setting_target(key) {
+            Some("zai_api_region") => settings.zai_api_region = value.to_owned(),
+            Some("minimax_api_region") => settings.minimax_api_region = value.to_owned(),
+            Some("minimax_billing_mode") => settings.minimax_billing_mode = value.to_owned(),
+            Some("volcengine_region") => settings.volcengine_region = value.to_owned(),
+            Some("volcengine_agent_region") => settings.volcengine_agent_region = value.to_owned(),
+            Some("qoder_site") => settings.qoder_site = value.to_owned(),
+            Some("alibaba_variant") => settings.alibaba_variant = value.to_owned(),
+            _ => return,
+        }
+        self.limit_settings_draft = Some(settings);
+    }
+
+    /// The command that writes the selected provider's credentials.
+    ///
+    /// Every non-empty draft becomes a [`ProviderCredentialEntry`]; the material
+    /// zeroes itself when the worker consumes it, and its `Debug` prints
+    /// `[redacted]`. An empty draft is not an entry: clearing is the separate
+    /// clear command.
+    pub fn save_limit_credentials_command(&mut self) -> Result<ApplicationCommand, String> {
+        let provider = self.selected_limit_provider.clone();
+        let Some(definition) = limit_provider_definition(&provider) else {
+            return Err("That provider does not take entered credentials.".to_owned());
+        };
+        let mut entries = Vec::new();
+        for field in definition.fields {
+            let Some(value) = self.limit_credential_inputs.get(field.logical_id) else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            let material = CredentialMaterial::from_secret_bytes(value.as_bytes().to_vec())
+                .map_err(|_| "Enter a credential value first.".to_owned())?;
+            entries.push(ProviderCredentialEntry {
+                logical_id: field.logical_id.to_owned(),
+                value: Some(material),
+            });
+        }
+        let settings = self.limit_settings();
+        let settings_changed = self
+            .application_snapshot
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.provider_settings != settings);
+        if entries.is_empty() && !settings_changed {
+            return Err("Enter a credential or change a provider setting first.".to_owned());
+        }
+        self.limit_credential_inputs.clear();
+        Ok(ApplicationCommand::SaveProviderCredentials {
+            provider,
+            entries,
+            settings: Some(settings),
+        })
+    }
+
+    /// The command that clears every credential the selected provider owns.
+    ///
+    /// Returns `None` when nothing is configured, so a disabled button can never
+    /// issue a no-op write.
+    pub fn clear_limit_credentials_command(&mut self) -> Option<ApplicationCommand> {
+        let provider = self.selected_limit_provider.clone();
+        let definition = limit_provider_definition(&provider)?;
+        let configured = self
+            .application_snapshot
+            .as_ref()
+            .map(|snapshot| &snapshot.configured_limit_credentials);
+        let any_configured = configured.is_some_and(|configured| {
+            definition
+                .fields
+                .iter()
+                .any(|field| configured.contains(field.logical_id))
+        });
+        if !any_configured {
+            return None;
+        }
+        self.limit_credential_inputs.clear();
+        Some(ApplicationCommand::SaveProviderCredentials {
+            provider,
+            entries: definition
+                .fields
+                .iter()
+                .map(|field| ProviderCredentialEntry {
+                    logical_id: field.logical_id.to_owned(),
+                    value: None,
+                })
+                .collect(),
+            settings: None,
+        })
+    }
+
     pub fn set_clock_ms(&mut self, clock_ms: i64) {
         self.clock_ms = Some(clock_ms);
     }
@@ -1080,12 +2245,19 @@ impl UiController {
             presentation.quota = self.quota_presentation();
             return presentation;
         };
-        let sorted = sorted_sessions(snapshot);
+        let sorted = sorted_sessions(snapshot)
+            .into_iter()
+            .filter(|row| {
+                !self
+                    .session_meta
+                    .is_hidden(&row.key.client, &row.key.session)
+            })
+            .collect::<Vec<_>>();
         let pricing = self.pricing.as_ref();
         let recent_sessions = sorted
             .iter()
             .take(HOME_RECENT_LIMIT)
-            .map(|row| session_row(row, pricing))
+            .map(|row| session_row(row, pricing, &self.session_meta))
             .collect();
         let filtered = sorted
             .into_iter()
@@ -1097,12 +2269,31 @@ impl UiController {
         let end = start.saturating_add(SESSION_PAGE_SIZE).min(filtered.len());
         let sessions = filtered[start..end]
             .iter()
-            .map(|row| session_row(row, pricing))
+            .map(|row| session_row(row, pricing, &self.session_meta))
             .collect();
         let sources = source_rows(snapshot);
 
         UiPresentation {
             generation: snapshot.generation,
+            window: {
+                let appearance = self
+                    .application_snapshot
+                    .as_ref()
+                    .map(|snapshot| &snapshot.settings.appearance)
+                    .unwrap_or(&self.committed_appearance);
+                WindowPresentation {
+                    behavior: appearance.window_behavior,
+                    tray_mode: appearance.tray_mode,
+                    tray_content: appearance.tray_content,
+                    close_to_tray: self
+                        .application_snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.settings.close_to_tray),
+                    logical_size: (1180, 760),
+                    scale: 1.0,
+                    hidden_by_user: self.window_hidden_by_user,
+                }
+            },
             // Committed settings, not the draft: an unsaved choice must not
             // repaint the window.
             appearance: AppearancePresentation::resolve(
@@ -1114,7 +2305,14 @@ impl UiController {
             ),
             home: home_summary(snapshot, &sources, self.period, self.clock_ms, pricing),
             tray: tray_presentation(snapshot, self.clock_ms, pricing),
-            trends: trends_presentation(snapshot, self.clock_ms),
+            trends: trends_presentation(
+                snapshot,
+                self.application_snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.daily_history.as_slice())
+                    .unwrap_or_default(),
+                self.clock_ms,
+            ),
             models: models_presentation(snapshot, self.period, self.clock_ms, pricing),
             detail: session_detail(snapshot, self.selected_session.as_ref(), pricing),
             update: self.update.clone(),
@@ -1130,6 +2328,14 @@ impl UiController {
             refresh_available: !snapshot.source_health.is_empty(),
             watch_status: match snapshot.watch_status {
                 WatchStatus::Available => "Watching configured sources".to_owned(),
+                WatchStatus::Polling => match snapshot.watch_mode_note() {
+                    Some(note) => format!("Watching by {note}"),
+                    None => "Watching by polling".to_owned(),
+                },
+                WatchStatus::Degraded => match snapshot.watch_mode_note() {
+                    Some(note) => format!("Updates unreliable · {note}"),
+                    None => "Updates unreliable · polling is failing".to_owned(),
+                },
                 WatchStatus::Unavailable => "Watcher unavailable · refresh manually".to_owned(),
             },
             settings: self.settings_presentation(),
@@ -1170,6 +2376,26 @@ impl UiController {
             if let Some(notice) = &self.startup_notice {
                 empty.notice = notice.clone();
             }
+            // Keep the provider the user picked and anything typed, even before a
+            // snapshot exists: the panel is usable (if not savable) from the start.
+            let settings = self.limit_settings();
+            let fields = limit_credential_rows(
+                &BTreeSet::new(),
+                &self.selected_limit_provider,
+                &self.limit_credential_inputs,
+            );
+            empty.limit_providers =
+                limit_provider_rows(&BTreeSet::new(), &self.selected_limit_provider);
+            empty.selected_limit_provider = self.selected_limit_provider.clone();
+            empty.limit_setting_options =
+                limit_setting_options(&self.selected_limit_provider, &settings);
+            empty.volcengine_region_draft = settings.volcengine_region.clone();
+            empty.volcengine_agent_region_draft = settings.volcengine_agent_region.clone();
+            empty.limit_credential_save_enabled = !fields
+                .iter()
+                .all(|field| field.draft_value.trim().is_empty())
+                || self.limit_settings_draft.is_some();
+            empty.limit_credential_fields = fields;
             return empty;
         };
         let draft = self
@@ -1179,6 +2405,13 @@ impl UiController {
             .unwrap_or_else(|| snapshot.settings.open_draft());
         let validation = settings_validation_notice(&snapshot.settings, &draft);
         let dirty = draft != snapshot.settings.open_draft();
+        // The credential panel has its own unsaved state, separate from the
+        // settings draft: a typed secret or a changed provider setting.
+        let limit_settings = self.limit_settings();
+        let limit_fields_dirty = definition_has_draft(
+            limit_provider_definition(&self.selected_limit_provider),
+            &self.limit_credential_inputs,
+        );
         let sources = snapshot
             .settings
             .sources
@@ -1261,6 +2494,83 @@ impl UiController {
                 language_label(draft.appearance.language)
             ),
             settings_warnings: settings_warnings(&snapshot.settings.appearance),
+            limit_providers: limit_provider_rows(
+                &snapshot.configured_limit_credentials,
+                &self.selected_limit_provider,
+            ),
+            selected_limit_provider: self.selected_limit_provider.clone(),
+            limit_credential_fields: limit_credential_rows(
+                &snapshot.configured_limit_credentials,
+                &self.selected_limit_provider,
+                &self.limit_credential_inputs,
+            ),
+            home_module_rows: home_module_rows(
+                &draft.appearance.home_modules,
+                &draft.hidden_home_modules,
+            ),
+            currency_rate_mode_options: rate_mode_options(draft.appearance.rate_mode),
+            currency_rate_draft: self.currency_rate_draft.clone().unwrap_or_default(),
+            currency_rate_summary: currency_rate_summary(
+                draft.appearance.currency,
+                draft.appearance.rate_mode,
+                &draft.appearance.currency_rates,
+                self.currency_rate_draft.as_deref(),
+            ),
+            unit_options: unit_options(draft.appearance.units),
+            unit_summary: format!(
+                "Token numbers: {}",
+                match draft.appearance.units {
+                    crate::settings::TokenUnits::Western => "Western (1.2M)",
+                    crate::settings::TokenUnits::Localized => "Localized units",
+                }
+            ),
+            window_behavior_options: window_behavior_options(draft.appearance.window_behavior),
+            tray_mode: draft.appearance.tray_mode,
+            tray_content_options: tray_content_options(draft.appearance.tray_content),
+            background_opacity: i32::from(draft.appearance.background_opacity),
+            color_rows: color_rows(&draft.appearance.theme_colors),
+            alias_grouping_options: alias_grouping_options(draft.appearance.alias_grouping),
+            alias_rows: alias_rows(&draft.appearance.model_aliases),
+            custom_price_rows: custom_price_rows(&draft.appearance.custom_pricing),
+            limits_enabled: draft.appearance.limits_enabled,
+            limits_refresh_mode_options: refresh_mode_options(draft.appearance.limits_refresh_mode),
+            limits_refresh_ms: draft.appearance.limits_refresh_ms,
+            show_limit_used: draft.appearance.show_limit_used,
+            mask_limit_emails: draft.appearance.mask_limit_emails,
+            subscription_rows: subscription_rows(
+                &draft.appearance.subscriptions,
+                draft.appearance.currency,
+            ),
+            start_at_login: draft.appearance.start_at_login,
+            // `main.rs` fills the applied state after it talks to the OS; the
+            // presentation reports intent, and a mismatch is surfaced there.
+            start_at_login_applied: self.start_at_login_applied,
+            window_shortcut: draft
+                .appearance
+                .window_shortcut
+                .as_ref()
+                .map(|shortcut| shortcut.to_string_chord())
+                .unwrap_or_default(),
+            window_shortcut_notice: self.window_shortcut_notice.clone(),
+            limit_setting_options: limit_setting_options(
+                &self.selected_limit_provider,
+                &limit_settings,
+            ),
+            volcengine_region_draft: limit_settings.volcengine_region.clone(),
+            volcengine_agent_region_draft: limit_settings.volcengine_agent_region.clone(),
+            limit_credential_notice: snapshot.limit_credential_notice.clone().unwrap_or_default(),
+            limit_credential_save_enabled: limit_fields_dirty
+                || self.limit_settings_draft.is_some(),
+            limit_credential_clear_enabled: limit_provider_definition(
+                &self.selected_limit_provider,
+            )
+            .is_some_and(|definition| {
+                definition.fields.iter().any(|field| {
+                    snapshot
+                        .configured_limit_credentials
+                        .contains(field.logical_id)
+                })
+            }),
         }
     }
 
@@ -1343,6 +2653,7 @@ impl SnapshotMailbox {
 fn empty_presentation(search_query: &str) -> UiPresentation {
     UiPresentation {
         generation: 0,
+        window: WindowPresentation::default(),
         // Before startup completes there are no committed settings, so the window
         // shows the palette it has always used rather than flickering to light.
         appearance: AppearancePresentation::default(),
@@ -1451,6 +2762,54 @@ fn is_supported_client(client: &str) -> bool {
     crate::catalog::tracks_client(client)
 }
 
+/// A quota provider's catalog name.
+///
+/// Providers and clients are different vocabularies: a provider id is what
+/// `assets/catalog.json` names, and its label is what a reader recognises. The
+/// two overlap for some ids (`zed`, `opencode`) and diverge for others (`zai` is
+/// `GLM`, `minimax` is `MiniMax`), so this is a separate table rather than a
+/// reuse of [`client_label`].
+fn provider_label(provider: &str) -> &'static str {
+    match provider {
+        "claude" => "Claude CLI",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        "cursor" => "Cursor",
+        "antigravity" => "Antigravity",
+        "cline" => "Cline",
+        "factory" => "Factory Droid",
+        "kimi" => "Kimi",
+        "grok" => "Grok",
+        "copilot" => "GitHub Copilot",
+        "zed" => "Zed",
+        "commandcode" => "Command Code",
+        "mimo" => "Xiaomi MiMo",
+        "muse" => "Muse",
+        "zai" => "GLM",
+        "zaiteam" => "GLM Team",
+        "kiro" => "Kiro",
+        "workbuddy" => "WorkBuddy",
+        "qoder" => "Qoder",
+        "deepseek" => "DeepSeek",
+        "devin" => "Devin",
+        "minimax" => "MiniMax",
+        "mistral" => "Mistral",
+        "typesafe" => "TypeSafe",
+        "openrouter" => "OpenRouter",
+        "volcengine" => "Volcengine",
+        "ollama" => "Ollama",
+        "trae" => "Trae",
+        "alibaba" => "Alibaba Cloud",
+        "stepfun" => "StepFun",
+        "notion" => "Notion",
+        "manus" => "Manus",
+        "hark" => "Hark",
+        "opendesign" => "OpenDesign",
+        "thirdparty" => "Third-party APIs",
+        other => client_label(other),
+    }
+}
+
 fn client_label(client: &str) -> &'static str {
     match client {
         "amp" => "Amp",
@@ -1484,6 +2843,7 @@ fn client_label(client: &str) -> &'static str {
         "prime-agent" => "Prime Agent",
         "jcode" => "Jcode",
         "roocode" => "Roo Code",
+        "qoder" => "Qoder",
         "qodercn" => "Qoder CN",
         "dsh" => "DeepSeek Harness",
         "lmstudio" => "LM Studio",
@@ -1509,6 +2869,626 @@ fn client_label(client: &str) -> &'static str {
         "mixed" => "Session archive",
         _ => "Unavailable client",
     }
+}
+
+/// One credential field the Settings panel can write.
+struct LimitCredentialFieldDefinition {
+    logical_id: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    /// Whether the value is a secret and must be typed into a password field.
+    secret: bool,
+}
+
+/// One provider the Settings credential panel can write.
+struct LimitProviderDefinition {
+    id: &'static str,
+    label: &'static str,
+    fields: &'static [LimitCredentialFieldDefinition],
+}
+
+/// Every provider a credential can be entered for, in catalog order.
+///
+/// `claude` and `codex` keep their own sign-in flows and are not listed. A lane
+/// whose supported credential is not a secret (an organization id) lists it
+/// beside the secret it accompanies.
+const LIMIT_PROVIDERS: &[LimitProviderDefinition] = &[
+    LimitProviderDefinition {
+        id: "opencode",
+        label: "OpenCode",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/opencode/apiKey",
+            label: "Go API key",
+            placeholder: "Paste your OpenCode Go key",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "cursor",
+        label: "Cursor",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/cursor/cookie",
+            label: "Session cookie",
+            placeholder: "WorkosCursorSessionToken value",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "antigravity",
+        label: "Antigravity",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/antigravity/credentials",
+            label: "Credential document",
+            placeholder: "{\"accessToken\":\"\u{2026}\",\"refreshToken\":\"\u{2026}\"}",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "cline",
+        label: "Cline",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/cline/apiKey",
+            label: "API key",
+            placeholder: "Paste your Cline API key",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "factory",
+        label: "Factory Droid",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/factory/apiKey",
+            label: "API key",
+            placeholder: "Paste your Factory API key",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "kimi",
+        label: "Kimi",
+        fields: &[
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/kimi/apiKey",
+                label: "Code API key",
+                placeholder: "Paste your Kimi Code API key",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/kimi/webAccessToken",
+                label: "Web token",
+                placeholder: "Optional kimi-auth token",
+                secret: true,
+            },
+        ],
+    },
+    LimitProviderDefinition {
+        id: "grok",
+        label: "Grok",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/grok/bearerToken",
+            label: "Bearer token",
+            placeholder: "Paste your Grok bearer token",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "copilot",
+        label: "GitHub Copilot",
+        fields: &[
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/copilot/apiToken",
+                label: "API token",
+                placeholder: "Paste your GitHub Copilot token",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/copilot/enterpriseHost",
+                label: "Enterprise host",
+                placeholder: "github.com",
+                secret: false,
+            },
+        ],
+    },
+    LimitProviderDefinition {
+        id: "mimo",
+        label: "Xiaomi MiMo",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/mimo/cookie",
+            label: "Console cookie",
+            placeholder: "api-platform_serviceToken=\\u{2026}; userId=\\u{2026}",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "zai",
+        label: "Z.ai / GLM",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/zai/apiKey",
+            label: "API key",
+            placeholder: "Paste your Z.ai API key",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "zaiteam",
+        label: "GLM Team",
+        fields: &[
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/zaiTeam/apiKey",
+                label: "API key",
+                placeholder: "Paste your GLM Team API key",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/zaiTeam/organizationId",
+                label: "Organization ID",
+                placeholder: "Team organization id",
+                secret: false,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/zaiTeam/projectId",
+                label: "Project ID",
+                placeholder: "Team project id",
+                secret: false,
+            },
+        ],
+    },
+    LimitProviderDefinition {
+        id: "deepseek",
+        label: "DeepSeek",
+        fields: &[
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/deepseek/apiKey",
+                label: "API key",
+                placeholder: "Paste your DeepSeek API key",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/deepseek/webToken",
+                label: "Web token",
+                placeholder: "Optional console session token",
+                secret: true,
+            },
+        ],
+    },
+    LimitProviderDefinition {
+        id: "minimax",
+        label: "Minimax",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/minimax/apiKey",
+            label: "API key",
+            placeholder: "Paste your MiniMax API key",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "mistral",
+        label: "Mistral",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/mistral/cookie",
+            label: "Session cookie",
+            placeholder: "ory_session_\\u{2026}",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "openrouter",
+        label: "OpenRouter",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/openrouter/apiKey",
+            label: "API key",
+            placeholder: "sk-or-v1-\\u{2026}",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "volcengine",
+        label: "Volcengine",
+        fields: &[
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/volcengine/accessKeyId",
+                label: "Access key ID",
+                placeholder: "AKLT\\u{2026}",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/volcengine/apiKey",
+                label: "API key",
+                placeholder: "Ark API key",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/volcengine/secretAccessKey",
+                label: "Secret access key",
+                placeholder: "Secret for the access key",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/volcengine/agentAccessKeyId",
+                label: "Agent access key ID",
+                placeholder: "Optional agent access key",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/volcengine/agentSecretAccessKey",
+                label: "Agent secret access key",
+                placeholder: "Secret for the agent access key",
+                secret: true,
+            },
+        ],
+    },
+    LimitProviderDefinition {
+        id: "stepfun",
+        label: "StepFun",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/stepfun/token",
+            label: "Oasis token",
+            placeholder: "Oasis-Token=\\u{2026}",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "workbuddy",
+        label: "WorkBuddy",
+        fields: &[
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/workbuddy/accessToken",
+                label: "Access token",
+                placeholder: "Paste your WorkBuddy access token",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/workbuddy/userId",
+                label: "User ID",
+                placeholder: "WorkBuddy user id",
+                secret: false,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/workbuddy/enterpriseId",
+                label: "Enterprise ID",
+                placeholder: "Optional enterprise id",
+                secret: false,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/workbuddy/realm",
+                label: "Realm",
+                placeholder: "cn or ai",
+                secret: false,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/workbuddy/domain",
+                label: "Domain",
+                placeholder: "Optional account domain",
+                secret: false,
+            },
+        ],
+    },
+    LimitProviderDefinition {
+        id: "hark",
+        label: "Hark",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/hark/cookie",
+            label: "Session cookie",
+            placeholder: "__Secure-hark.session_token=\\u{2026}",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "zed",
+        label: "Zed",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/zed/cookie",
+            label: "Session cookie",
+            placeholder: "Paste your dashboard.zed.dev Cookie header",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "commandcode",
+        label: "Command Code",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/commandcode/cookie",
+            label: "Session cookie",
+            placeholder: r#"Cookie header or a "Copy as cURL" capture"#,
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "muse",
+        label: "Muse",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/muse/webCookie",
+            label: "Web cookie",
+            placeholder: "Paste your muse.ai Cookie header",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "qoder",
+        label: "Qoder",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/qoder/cookie",
+            label: "Session cookie",
+            placeholder: "Paste your Qoder Cookie header",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "devin",
+        label: "Devin",
+        fields: &[
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/devin/bearerToken",
+                label: "Bearer token",
+                placeholder: "Paste your Devin bearer token",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/devin/organization",
+                label: "Organization",
+                placeholder: "acme, org/acme, or a settings URL",
+                secret: false,
+            },
+        ],
+    },
+    LimitProviderDefinition {
+        id: "typesafe",
+        label: "TypeSafe",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/typesafe/cookie",
+            label: "Session cookie",
+            placeholder: "Paste your console.typesafe.ai Cookie header",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "ollama",
+        label: "Ollama",
+        fields: &[
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/ollama/apiKey",
+                label: "API key",
+                placeholder: "Paste your Ollama Cloud API key",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/ollama/cookie",
+                label: "Web cookie (not supported here)",
+                placeholder: "Optional; the API key is the supported lane",
+                secret: true,
+            },
+        ],
+    },
+    LimitProviderDefinition {
+        id: "trae",
+        label: "Trae CN",
+        fields: &[
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/trae/accessToken",
+                label: "Access token",
+                placeholder: "Cloud-IDE-Token",
+                secret: true,
+            },
+            LimitCredentialFieldDefinition {
+                logical_id: "providers/trae/cookie",
+                label: "Web cookie (not supported here)",
+                placeholder: "Optional; the access token is the supported lane",
+                secret: true,
+            },
+        ],
+    },
+    LimitProviderDefinition {
+        id: "alibaba",
+        label: "Alibaba Cloud",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/alibaba/cookie",
+            label: "Console cookie",
+            placeholder: "Paste the Cookie header from the token-plan console",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "notion",
+        label: "Notion AI",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/notion/cookie",
+            label: "Session cookie (fixture-only)",
+            placeholder: "Stored, but this lane makes no live request",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "manus",
+        label: "Manus",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/manus/sessionToken",
+            label: "Session token",
+            placeholder: "Paste the session_id value or a Cookie header",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "opendesign",
+        label: "OpenDesign",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/opendesign/cookie",
+            label: "Session cookie",
+            placeholder: "Paste your open-design.ai Cookie header",
+            secret: true,
+        }],
+    },
+    LimitProviderDefinition {
+        id: "thirdparty",
+        label: "Third-party APIs",
+        fields: &[LimitCredentialFieldDefinition {
+            logical_id: "providers/thirdparty/profiles",
+            label: "Profiles (JSON)",
+            placeholder: "{\"Mine\":{\"adapter\":\"newapi-account\",\"baseUrl\":\"https://\u{2026}\",\"accessToken\":\"\u{2026}\"}}",
+            secret: true,
+        }],
+    },
+];
+
+fn limit_provider_definition(id: &str) -> Option<&'static LimitProviderDefinition> {
+    LIMIT_PROVIDERS.iter().find(|provider| provider.id == id)
+}
+
+fn limit_credential_field(
+    provider_id: &str,
+    logical_id: &str,
+) -> Option<&'static LimitCredentialFieldDefinition> {
+    limit_provider_definition(provider_id)?
+        .fields
+        .iter()
+        .find(|field| field.logical_id == logical_id)
+}
+
+fn limit_provider_rows(
+    configured: &BTreeSet<String>,
+    selected: &str,
+) -> Vec<LimitCredentialProviderRow> {
+    LIMIT_PROVIDERS
+        .iter()
+        .map(|provider| LimitCredentialProviderRow {
+            id: provider.id.to_owned(),
+            label: provider.label.to_owned(),
+            configured: provider
+                .fields
+                .iter()
+                .any(|field| configured.contains(field.logical_id)),
+            selected: provider.id == selected,
+        })
+        .collect()
+}
+
+fn limit_credential_rows(
+    configured: &BTreeSet<String>,
+    provider_id: &str,
+    drafts: &std::collections::BTreeMap<String, String>,
+) -> Vec<LimitCredentialFieldRow> {
+    let Some(provider) = limit_provider_definition(provider_id) else {
+        return Vec::new();
+    };
+    provider
+        .fields
+        .iter()
+        .map(|field| LimitCredentialFieldRow {
+            logical_id: field.logical_id.to_owned(),
+            label: field.label.to_owned(),
+            placeholder: field.placeholder.to_owned(),
+            secret: field.secret,
+            configured: configured.contains(field.logical_id),
+            // Drafts only. A stored secret is never read into the window.
+            draft_value: drafts.get(field.logical_id).cloned().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The region/site/variant choices for the selected provider, draft ticked.
+fn limit_setting_options(
+    provider_id: &str,
+    settings: &crate::config::ProviderLimitsSettings,
+) -> Vec<LimitSettingOptionRow> {
+    let mut rows = Vec::new();
+    let mut push = |key: &str, group: &str, value: &str, label: &str, selected: bool| {
+        rows.push(LimitSettingOptionRow {
+            key: key.to_owned(),
+            label: format!("{group} \u{b7} {label}"),
+            value: value.to_owned(),
+            selected,
+        });
+    };
+    match provider_id {
+        "zai" => {
+            for (value, label) in [("global", "Global"), ("bigmodel-cn", "BigModel China")] {
+                push(
+                    "zaiApiRegion",
+                    "Region",
+                    value,
+                    label,
+                    settings.zai_api_region == value,
+                );
+            }
+        }
+        "minimax" => {
+            for (value, label) in [("token-plan", "Token Plan"), ("api", "Pay-as-you-go")] {
+                push(
+                    "minimaxBillingMode",
+                    "Billing mode",
+                    value,
+                    label,
+                    settings.minimax_billing_mode == value,
+                );
+            }
+            for (value, label) in [("", "Auto"), ("en", "Global"), ("cn", "China")] {
+                push(
+                    "minimaxApiRegion",
+                    "Region",
+                    value,
+                    label,
+                    settings.minimax_api_region == value,
+                );
+            }
+        }
+        "qoder" => {
+            for (value, label) in [("global", "Global"), ("cn", "China")] {
+                push(
+                    "qoderSite",
+                    "Site",
+                    value,
+                    label,
+                    settings.qoder_site == value,
+                );
+            }
+        }
+        "alibaba" => {
+            for (value, label) in [
+                ("cn", "Bailian \u{b7} Team"),
+                ("intl", "Model Studio \u{b7} Team"),
+                ("cn-personal", "Bailian \u{b7} Personal"),
+                ("intl-personal", "Model Studio \u{b7} Personal"),
+            ] {
+                push(
+                    "alibabaVariant",
+                    "Console",
+                    value,
+                    label,
+                    settings.alibaba_variant == value,
+                );
+            }
+        }
+        _ => {}
+    }
+    rows
+}
+
+/// The settings field a choice key writes, accepting both wire and Rust names.
+fn limit_setting_target(key: &str) -> Option<&'static str> {
+    Some(match key.trim() {
+        "zaiApiRegion" | "zai_api_region" => "zai_api_region",
+        "minimaxApiRegion" | "minimax_api_region" => "minimax_api_region",
+        "minimaxBillingMode" | "minimax_billing_mode" => "minimax_billing_mode",
+        "volcengineRegion" | "volcengine_region" => "volcengine_region",
+        "volcengineAgentRegion" | "volcengine_agent_region" => "volcengine_agent_region",
+        "qoderSite" | "qoder_site" => "qoder_site",
+        "alibabaVariant" | "alibaba_variant" => "alibaba_variant",
+        _ => return None,
+    })
+}
+
+/// Whether any field of `definition` has unsaved text.
+fn definition_has_draft(
+    definition: Option<&'static LimitProviderDefinition>,
+    drafts: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let Some(definition) = definition else {
+        return false;
+    };
+    definition.fields.iter().any(|field| {
+        drafts
+            .get(field.logical_id)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
 }
 
 fn safe_committed_timezone(timezone: &str) -> String {
@@ -1630,11 +3610,19 @@ fn matches_query(row: &SessionModelRollup, query: &str) -> bool {
         .all(|term| haystack.contains(&term.to_lowercase()))
 }
 
-fn session_row(row: &SessionModelRollup, pricing: &PricingCatalog) -> SessionRow {
+fn session_row(
+    row: &SessionModelRollup,
+    pricing: &PricingCatalog,
+    session_meta: &SessionMetaIndex,
+) -> SessionRow {
     let cache = u128::from(row.tokens.cache_read) + u128::from(row.tokens.cache_write);
+    let meta = session_meta.lookup(&row.key.client, &row.key.session);
     SessionRow {
         identity: identity(row),
         selection_key: selection_key_for(row),
+        title: meta.title.clone(),
+        project: meta.project.clone(),
+        group: meta.group.clone(),
         last_activity: format_timestamp(row.last_seen_ms),
         input: format_number(u128::from(row.tokens.input)),
         output: format_number(u128::from(row.tokens.output)),
@@ -1659,8 +3647,13 @@ fn source_rows(snapshot: &MonitorSnapshot) -> Vec<SourceHealthRow> {
         .map(|(index, source)| {
             let severity = match source.status {
                 SourceHealthStatus::Retained => SourceSeverity::Retained,
+                // Watching that has stopped, degraded, or fallen back to polling is
+                // reported as a watcher condition, because that is what changed.
                 SourceHealthStatus::Healthy | SourceHealthStatus::Pending
-                    if snapshot.watch_status == WatchStatus::Unavailable =>
+                    if matches!(
+                        snapshot.watch_status,
+                        WatchStatus::Unavailable | WatchStatus::Degraded
+                    ) =>
                 {
                     SourceSeverity::WatcherUnavailable
                 }
@@ -1672,6 +3665,8 @@ fn source_rows(snapshot: &MonitorSnapshot) -> Vec<SourceHealthRow> {
             SourceHealthRow {
                 name: format!("Source {}", index + 1),
                 format: source_format(source.format).to_owned(),
+                client: source.client.to_owned(),
+                availability: source.availability.code().to_owned(),
                 status: status_label(source.status).to_owned(),
                 detail: match (severity, source.source_generation) {
                     (SourceSeverity::Retained, Some(generation)) => {
@@ -1681,7 +3676,10 @@ fn source_rows(snapshot: &MonitorSnapshot) -> Vec<SourceHealthRow> {
                         format!("Generation {generation} · manual refresh available")
                     }
                     (SourceSeverity::WatcherUnavailable, None) => {
-                        "No successful observation · refresh manually".to_owned()
+                        match snapshot.watch_mode_note() {
+                            Some(note) => format!("No successful observation · {note}"),
+                            None => "No successful observation · refresh manually".to_owned(),
+                        }
                     }
                     (SourceSeverity::Healthy, Some(generation)) => {
                         let mut detail = format!("Generation {generation}");
@@ -1836,31 +3834,43 @@ fn quota_presentation(
     let now_ms = clock_ms.unwrap_or_else(current_time_ms);
     let rows: Vec<QuotaRow> = rows
         .iter()
-        .filter(|row| !row.windows.is_empty() || !row.status.is_ok())
+        .filter(|row| !row.windows.is_empty() || !row.status.carries_quota())
         .map(|row| {
-            let heading = if row.account_label.is_empty() {
-                client_label(&row.provider).to_owned()
+            // The heading is `provider · account_label · region`, with the plan
+            // label standing in when there is no account label. The catalog name
+            // is what a reader recognises, so it leads.
+            let mut heading = if !row.account_label.is_empty() {
+                format!(
+                    "{} \u{b7} {}",
+                    provider_label(&row.provider),
+                    row.account_label
+                )
+            } else if !row.plan_label.is_empty() {
+                format!(
+                    "{} \u{b7} {}",
+                    provider_label(&row.provider),
+                    row.plan_label
+                )
             } else {
-                format!("{} · {}", client_label(&row.provider), row.account_label)
+                provider_label(&row.provider).to_owned()
             };
+            if !row.region.is_empty() {
+                heading.push_str(&format!(" \u{b7} {}", row.region));
+            }
             let windows = row
                 .windows
                 .iter()
                 .map(|window| {
-                    let used = window.used_percent();
+                    let (show_meter, used_percent, amount) = quota_window_text(window);
                     QuotaWindow {
                         label: window
                             .label
                             .clone()
                             .unwrap_or_else(|| window_kind_label(window.kind)),
-                        used_percent: used
-                            .map(|percent| percent.round().clamp(0.0, 100.0) as i32)
-                            .unwrap_or(0),
-                        amount: match used {
-                            Some(percent) => format!("{}% used", percent.round() as i64),
-                            None => "Not reported".to_owned(),
-                        },
+                        used_percent,
+                        amount,
                         reset: reset_text(window, now_ms),
+                        show_meter,
                     }
                 })
                 .collect();
@@ -1879,7 +3889,7 @@ fn quota_presentation(
     let headline = if empty {
         "Provider limits".to_owned()
     } else {
-        format!("Provider limits · {} tracked", rows.len())
+        format!("Provider limits \u{b7} {} tracked", rows.len())
     };
     let fallback = match notice {
         Some(notice) => Some(notice.to_owned()),
@@ -1890,6 +3900,112 @@ fn quota_presentation(
         rows,
         notice: if empty { fallback } else { None },
     }
+}
+
+/// One window's meter flag, percentage and side text.
+///
+/// A meter is drawn only when the provider gave a percentage and the window has
+/// a denominator; everything else is words. A balance, an unlimited allowance
+/// and a bare spend counter each have no denominator, so a bar there would claim
+/// one they never sent.
+fn quota_window_text(window: &crate::limits::Window) -> (bool, i32, String) {
+    use crate::limits::window::WindowMetric;
+    // An unlimited allowance is an explicit answer.
+    if window
+        .detail
+        .as_deref()
+        .is_some_and(|detail| detail == "unlimited")
+    {
+        return (false, 0, "Unlimited".to_owned());
+    }
+    // A currency balance: "$12.34 left", "\u{a5}50.00 left", "\u{20ac}7.50 left".
+    if let Some(currency) = window.currency.as_deref()
+        && matches!(
+            currency,
+            "USD" | "CNY" | "EUR" | "GBP" | "JPY" | "KRW" | "INR"
+        )
+        && let Some(remaining) = window.remaining
+    {
+        let symbol = currency_symbol(currency);
+        return (
+            false,
+            0,
+            format!("{symbol}{} left", format_plain_amount(remaining)),
+        );
+    }
+    // A credits balance: "500 credits left".
+    if window.metric == Some(WindowMetric::Credits)
+        && let Some(remaining) = window.remaining
+        && window.limit.is_none()
+    {
+        return (
+            false,
+            0,
+            format!("{} credits left", format_count(remaining)),
+        );
+    }
+    // A cap with a percentage: the meter and "N% used".
+    if let Some(percent) = window.used_percent() {
+        let rounded = percent.round();
+        return (
+            window.is_meterable(),
+            rounded.clamp(0.0, 100.0) as i32,
+            format!("{}% used", rounded as i64),
+        );
+    }
+    // A bare spend counter: "1,234 used" (a count, so no decimals).
+    if let Some(used) = window.used {
+        return (false, 0, format!("{} used", format_count(used)));
+    }
+    (false, 0, "Not reported".to_owned())
+}
+
+/// The display symbol for a currency code.
+fn currency_symbol(currency: &str) -> &'static str {
+    match currency {
+        "USD" => "$",
+        "CNY" => "\u{a5}",
+        "EUR" => "\u{20ac}",
+        "GBP" => "\u{a3}",
+        "JPY" => "\u{a5}",
+        "KRW" => "\u{20a9}",
+        "INR" => "\u{20b9}",
+        _ => "",
+    }
+}
+
+/// A plain count with thousands separators and no decimals.
+fn format_count(value: f64) -> String {
+    let whole = value.abs().trunc() as u128;
+    let mut digits = whole.to_string();
+    for index in (1..digits.len()).rev() {
+        if (digits.len() - index).is_multiple_of(3) {
+            digits.insert(index, ',');
+        }
+    }
+    if value < 0.0 {
+        format!("-{digits}")
+    } else {
+        digits
+    }
+}
+
+/// A dollar amount with two decimals and thousands separators.
+fn format_plain_amount(value: f64) -> String {
+    let negative = value < 0.0;
+    let value = value.abs();
+    let whole = value.trunc() as u128;
+    let cents = ((value - value.trunc()) * 100.0).round() as u128;
+    let cents = if cents >= 100 { 100 } else { cents };
+    let mut digits = whole.to_string();
+    // Insert separators every three digits from the right.
+    for index in (1..digits.len()).rev() {
+        if (digits.len() - index).is_multiple_of(3) {
+            digits.insert(index, ',');
+        }
+    }
+    let sign = if negative { "-" } else { "" };
+    format!("{sign}{digits}.{cents:02}")
 }
 
 /// A window's cadence, in the same words the rest of the window uses.
@@ -1914,6 +4030,11 @@ fn limit_status_label(status: crate::limits::LimitStatus) -> String {
         crate::limits::LimitStatus::Timeout => "Timed out".to_owned(),
         crate::limits::LimitStatus::Unavailable => "Unavailable".to_owned(),
         crate::limits::LimitStatus::Error => "Error".to_owned(),
+        // Not failures a reader can fix: one needs something this app does not
+        // do, the other is a reading nobody has confirmed against a real
+        // account. Both say so rather than reading as an outage.
+        crate::limits::LimitStatus::Unsupported => "Not supported here".to_owned(),
+        crate::limits::LimitStatus::Unverified => "Unverified".to_owned(),
     }
 }
 
@@ -1922,6 +4043,7 @@ fn limit_status_label(status: crate::limits::LimitStatus) -> String {
 /// An absent or unparseable reset is empty rather than a guess: a wrong "resets
 /// in 3 hours" is worse than no reset line.
 fn reset_text(window: &crate::limits::Window, now_ms: i64) -> String {
+    use crate::limits::window::BoundaryKind;
     if let Some(description) = &window.reset_description
         && !description.trim().is_empty()
     {
@@ -1930,35 +4052,51 @@ fn reset_text(window: &crate::limits::Window, now_ms: i64) -> String {
     let Some(reset_ms) = window.resets_at_ms() else {
         return String::new();
     };
+    // The boundary decides the word: a quota that refills "resets", a grant that
+    // lapses "expires", a meter that does both "changes".
+    let (verb, due) = match window.boundary_kind {
+        Some(BoundaryKind::Expiry) => ("Expire", "Expired"),
+        Some(BoundaryKind::Mixed) => ("Change", "Changed"),
+        _ => ("Reset", "Reset due"),
+    };
     let remaining = reset_ms.saturating_sub(now_ms);
     if remaining <= 0 {
-        return "Reset due".to_owned();
+        return due.to_owned();
     }
     let minutes = remaining / 60_000;
     if minutes < 60 {
-        return format!("Resets in {minutes}m");
+        return format!("{verb}s in {minutes}m");
     }
     let hours = minutes / 60;
     if hours < 48 {
         let rest = minutes % 60;
         return if rest == 0 {
-            format!("Resets in {hours}h")
+            format!("{verb}s in {hours}h")
         } else {
-            format!("Resets in {hours}h {rest}m")
+            format!("{verb}s in {hours}h {rest}m")
         };
     }
-    format!("Resets in {}d", hours / 24)
+    format!("{verb}s in {}d", hours / 24)
 }
 
-fn trends_presentation(snapshot: &MonitorSnapshot, clock_ms: Option<i64>) -> TrendsPresentation {
+fn trends_presentation(
+    snapshot: &MonitorSnapshot,
+    history: &[crate::history::DailyRecord],
+    clock_ms: Option<i64>,
+) -> TrendsPresentation {
     let now_ms = clock_ms.unwrap_or_else(current_time_ms);
     let Ok(series) = daily_series(&snapshot.canonical, TREND_DAYS, now_ms) else {
         return TrendsPresentation {
             headline: "Trend history unavailable".to_owned(),
+            speed: String::new(),
             heatmap_note: "Trend history unavailable".to_owned(),
             ..TrendsPresentation::default()
         };
     };
+
+    // Speed comes from the *persisted* timed counters, which an in-memory series
+    // does not carry: the canonical snapshot counts tokens, not durations.
+    let speed = speed_from_history(history, &series, now_ms);
     let known_days = series
         .iter()
         .filter(|day| day.state != DayState::Unknown)
@@ -2014,12 +4152,45 @@ fn trends_presentation(snapshot: &MonitorSnapshot, clock_ms: Option<i64>) -> Tre
     );
     TrendsPresentation {
         headline,
+        speed,
         rows,
         months,
         heatmap: heatmap(&series, busiest),
         heatmap_note: "Unknown days are drawn distinctly and excluded from totals".to_owned(),
         known_days,
         unknown_days,
+    }
+}
+
+/// Generation speed over the visible window.
+///
+/// The counters are summed across every known day and divided once, so the rate is
+/// duration-weighted — a long slow day is not outvoted by a short fast one. No
+/// duration is apportioned by tokens anywhere in this path; a day without timed
+/// counters simply contributes nothing, and a window with none says so instead of
+/// claiming zero.
+fn speed_from_history(
+    history: &[crate::history::DailyRecord],
+    series: &[crate::analytics::DailyUsage],
+    now_ms: i64,
+) -> String {
+    let Some(last) = series.last() else {
+        return String::new();
+    };
+    let _ = now_ms;
+    let today = last.day;
+    let Ok(days) = crate::history::daily::pack(history, today, TREND_DAYS) else {
+        return String::new();
+    };
+    let speed = crate::history::daily::Speed::from_days(&days);
+    match speed.output_per_second {
+        // A unit, not prose: "tok/s" is the same word in every locale.
+        Some(rate) => format!(
+            "Generation speed · {} tok/s · {} timed minutes",
+            format_number(u128::from(rate.round().max(0.0) as u64)),
+            format_number(u128::from(speed.timed.duration_ms / 60_000))
+        ),
+        None => "Generation speed · no timed output in this window".to_owned(),
     }
 }
 
@@ -2286,6 +4457,7 @@ fn source_format(format: SourceFormat) -> &'static str {
         SourceFormat::VibeJson => "Mistral Vibe",
         SourceFormat::PrimeAgentJsonl => "Prime Agent",
         SourceFormat::JcodeJson => "Jcode",
+        SourceFormat::QoderJsonl => "Qoder",
         SourceFormat::QodercnJsonl | SourceFormat::QodercnSqlite => "Qoder CN",
         SourceFormat::DshJsonl => "DeepSeek Harness",
         SourceFormat::LmstudioLog => "LM Studio",

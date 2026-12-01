@@ -73,7 +73,7 @@ impl Retention {
         let mut row = attempt.provider.clone();
         let status = row.status;
 
-        if status.is_ok() {
+        if status.carries_quota() {
             // A window identity is its label when it has one, else its kind, so
             // two unlabelled session windows are the same window.
             let identity_of = |window: &Window| -> String {
@@ -165,6 +165,11 @@ impl Retention {
             entry.last_attempt = Some(row.clone());
             return (AttemptEffect::Retained, published);
         } else {
+            // A non-transient status is a real state change. `unverified` never
+            // reaches here (it carries quota); `unsupported` does, and clearing
+            // is correct: the lane cannot run in this build, so a bar retained
+            // from a build where it could would be a reading this one can never
+            // refresh.
             entry.last_good = None;
             AttemptEffect::Cleared
         };
@@ -185,6 +190,12 @@ impl Retention {
             .values()
             .filter_map(|entry| entry.last_good.clone())
             .collect()
+    }
+
+    /// Drop every account of one provider.
+    pub fn remove_provider(&mut self, provider: &str) {
+        let prefix = format!("{provider}\u{0}");
+        self.entries.retain(|key, _| !key.starts_with(&prefix));
     }
 
     /// Drop accounts that no longer exist.
@@ -264,6 +275,36 @@ mod tests {
             assert_eq!(retained.status, LimitStatus::Ok);
             assert_eq!(retained.windows[0].used_percent, Some(10.0));
         }
+    }
+
+    #[test]
+    fn an_unverified_reading_replaces_the_retained_row() {
+        // A lane nobody has corroborated still reports real quota, so it is
+        // stored exactly like a confirmed one: it replaces, and it survives a
+        // later outage rather than being discarded.
+        let mut retention = Retention::default();
+        let (effect, shown) = retention.apply(Attempt::new(row(
+            LimitStatus::Unverified,
+            vec![session(20.0)],
+        )));
+        assert_eq!(effect, AttemptEffect::Replaced);
+        assert_eq!(shown.status, LimitStatus::Unverified);
+        let (effect, _) = retention.apply(Attempt::new(row(LimitStatus::Error, Vec::new())));
+        assert_eq!(effect, AttemptEffect::Retained);
+        let retained = retention.last_good("claude", "acct").expect("retained");
+        assert_eq!(retained.status, LimitStatus::Unverified);
+        assert_eq!(retained.windows[0].used_percent, Some(20.0));
+    }
+
+    #[test]
+    fn an_unsupported_lane_clears_rather_than_looking_like_an_outage() {
+        let mut retention = Retention::default();
+        retention.apply(Attempt::new(row(LimitStatus::Ok, vec![session(10.0)])));
+        let (effect, shown) =
+            retention.apply(Attempt::new(row(LimitStatus::Unsupported, Vec::new())));
+        assert_eq!(effect, AttemptEffect::Cleared);
+        assert_eq!(shown.status, LimitStatus::Unsupported);
+        assert!(retention.rows().is_empty());
     }
 
     #[test]

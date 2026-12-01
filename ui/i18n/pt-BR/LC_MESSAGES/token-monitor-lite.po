@@ -13,6 +13,18 @@ msgstr ""
 msgid "1 USD = {rate}"
 msgstr "1 USD = {rate}"
 
+msgid "Account actions"
+msgstr "Ações da conta"
+
+msgid "Active days"
+msgstr "Dias ativos"
+
+msgid "Active time"
+msgstr "Tempo ativo"
+
+msgid "Activity"
+msgstr "Atividade"
+
 msgid "Appearance"
 msgstr "Aparência"
 
@@ -25,6 +37,21 @@ msgstr "Automático (sistema)"
 msgid "CNY - Chinese Yuan"
 msgstr "CNY - Yuan chinês"
 
+msgid "Cancel"
+msgstr "Cancel"
+
+msgid "Clients"
+msgstr "Clients"
+
+msgid "Close detail"
+msgstr "Close detail"
+
+msgid "Closing window"
+msgstr "Closing window"
+
+msgid "Collection"
+msgstr "Collection"
+
 msgid "Comfortable"
 msgstr "Comfortable"
 
@@ -34,8 +61,17 @@ msgstr "Compact"
 msgid "Currency"
 msgstr "Moeda"
 
+msgid "Current streak"
+msgstr "Sequência atual"
+
+msgid "Daily tracked tokens"
+msgstr "Daily tracked tokens"
+
 msgid "Dark"
 msgstr "Dark"
+
+msgid "Data export"
+msgstr "Data export"
 
 msgid "Density"
 msgstr "Density"
@@ -52,11 +88,23 @@ msgstr "English"
 msgid "Exchange rate"
 msgstr "Taxa de câmbio"
 
+msgid "Export now"
+msgstr "Export now"
+
+msgid "Finished"
+msgstr "Concluída"
+
 msgid "General"
 msgstr "General"
 
 msgid "HKD - Hong Kong Dollar"
 msgstr "HKD - Dólar de Hong Kong"
+
+msgid "Home"
+msgstr "Início"
+
+msgid "Idle"
+msgstr "Ociosa"
 
 msgid "Interface language"
 msgstr "Idioma da interface"
@@ -67,8 +115,53 @@ msgstr "Idioma"
 msgid "Light"
 msgstr "Light"
 
+msgid "Limits"
+msgstr "Limites"
+
+msgid "Longest streak"
+msgstr "Maior sequência"
+
+msgid "Main"
+msgstr "Main"
+
 msgid "Manual"
 msgstr "Manual"
+
+msgid "Migration report"
+msgstr "Migration report"
+
+msgid "Model share"
+msgstr "Model share"
+
+msgid "Models"
+msgstr "Modelos"
+
+msgid "Monthly"
+msgstr "Monthly"
+
+msgid "Next"
+msgstr "Next"
+
+msgid "Next page"
+msgstr "Próxima página"
+
+msgid "No live limit windows yet"
+msgstr "Nenhuma janela de limite ao vivo ainda"
+
+msgid "No model usage in this period"
+msgstr "Nenhum uso de modelos neste período"
+
+msgid "No sessions in this period"
+msgstr "Nenhuma sessão neste período"
+
+msgid "No sessions match “{query}”"
+msgstr "Nenhuma sessão corresponde a “{query}”"
+
+msgid "No sources configured"
+msgstr "No sources configured"
+
+msgid "No usage history yet"
+msgstr "Nenhum histórico de uso ainda"
 
 msgid "Off"
 msgstr "Desligado"
@@ -76,8 +169,23 @@ msgstr "Desligado"
 msgid "On"
 msgstr "Ligado"
 
+msgid "Peak day"
+msgstr "Dia de pico"
+
 msgid "Português (Brasil)"
 msgstr "Português (Brasil)"
+
+msgid "Previous"
+msgstr "Previous"
+
+msgid "Previous page"
+msgstr "Página anterior"
+
+msgid "Provider credentials"
+msgstr "Provider credentials"
+
+msgid "Recent sessions"
+msgstr "Recent sessions"
 
 msgid "Reduce Motion"
 msgstr "Reduzir movimento"
@@ -85,8 +193,44 @@ msgstr "Reduzir movimento"
 msgid "Reduce animations, or follow the system setting."
 msgstr "Reduz as animações ou segue a configuração do sistema."
 
+msgid "Refresh sources"
+msgstr "Refresh sources"
+
+msgid "Remove account"
+msgstr "Remover conta"
+
+msgid "Running"
+msgstr "Em execução"
+
+msgid "Save"
+msgstr "Save"
+
+msgid "Search captured client, session, or model"
+msgstr "Search captured client, session, or model"
+
+msgid "Search sessions"
+msgstr "Buscar sessões"
+
+msgid "Select all sources"
+msgstr "Select all sources"
+
+msgid "Session detail"
+msgstr "Session detail"
+
+msgid "Session pages"
+msgstr "Páginas de sessões"
+
+msgid "Sessions"
+msgstr "Sessões"
+
 msgid "Settings"
 msgstr "Settings"
+
+msgid "Source health"
+msgstr "Source health"
+
+msgid "Subscriptions"
+msgstr "Subscriptions"
 
 msgid "System"
 msgstr "Sistema"
@@ -100,8 +244,35 @@ msgstr "Tamanho do texto"
 msgid "Theme"
 msgstr "Theme"
 
+msgid "This month"
+msgstr "Este mês"
+
+msgid "This week"
+msgstr "Esta semana"
+
+msgid "Timezone"
+msgstr "Timezone"
+
+msgid "Tracked tokens"
+msgstr "Tracked tokens"
+
+msgid "Trends"
+msgstr "Tendências"
+
 msgid "USD - US Dollar"
 msgstr "USD - Dólar americano"
+
+msgid "Unknown days are drawn distinctly and excluded from totals"
+msgstr "Unknown days are drawn distinctly and excluded from totals"
+
+msgid "Waiting for you"
+msgstr "Aguardando sua resposta"
+
+msgid "Window"
+msgstr "Window"
+
+msgid "{count} running"
+msgstr "{count} em execução"
 
 msgid "日本語"
 msgstr "日本語"
@@ -114,3 +285,6 @@ msgstr "繁體中文"
 
 msgid "한국어"
 msgstr "한국어"
+
+msgid "＋ Add {provider} account"
+msgstr "＋ Adicionar conta {provider}"

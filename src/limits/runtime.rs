@@ -138,6 +138,12 @@ impl ProbeDeadline {
         }
     }
 
+    /// The deadline for the usual case of `accounts` probed at the default
+    /// budget. Named separately so a one-off probe reads as one.
+    pub fn default_for(accounts: usize) -> Self {
+        Self::for_accounts(accounts)
+    }
+
     pub fn deadline(&self) -> Duration {
         Duration::from_millis(self.deadline_ms.max(1) as u64)
     }
@@ -192,6 +198,17 @@ impl LimitsRuntime {
         if self.queued.remove(provider) {
             self.queue.retain(|queued| queued != provider);
         }
+    }
+
+    /// Revoke a provider and drop everything it retained.
+    ///
+    /// Used when a credential is cleared: the rows and the last-good readings
+    /// belong to a credential that no longer exists, so leaving them would show
+    /// quota for an account nobody configured.
+    pub fn clear_provider(&mut self, provider: &str) {
+        self.revoke(provider);
+        self.retention.remove_provider(provider);
+        let _ = self.lanes.remove(provider);
     }
 
     /// Every provider currently enabled.
@@ -284,7 +301,10 @@ impl LimitsRuntime {
                 random,
             );
             lane.retry_not_before_ms = now_ms.saturating_add(delay);
-        } else if worst.is_ok() || worst.needs_attention() {
+        } else if worst.carries_quota()
+            || worst.needs_attention()
+            || worst == LimitStatus::Unsupported
+        {
             lane.retry_attempt = 0;
             lane.retry_not_before_ms = 0;
         }
@@ -510,6 +530,8 @@ mod tests {
             four.deadline(),
             Duration::from_millis(four.deadline_ms() as u64)
         );
+        assert_eq!(ProbeDeadline::default_for(1), single);
+        assert_eq!(ProbeDeadline::default_for(4), four);
     }
 
     #[test]

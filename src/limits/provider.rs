@@ -48,6 +48,31 @@ impl LimitSource {
     }
 }
 
+/// A provider's monetary balance and spend rollups, when it reports them.
+///
+/// Only the fields the provider actually sent are present: a missing rollup is
+/// unknown, not zero, so it must not render as a real zero amount.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderBalance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today_spend: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week_spend: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub month_spend: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_time_spend: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_spend: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_spend: Option<f64>,
+}
+
 /// A provider's quota for one account.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +90,9 @@ pub struct LimitsProvider {
     pub account_email: String,
     #[serde(default)]
     pub plan_label: String,
+    /// Region the account belongs to, when a provider scopes quota by one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
     pub status: LimitStatus,
     pub source: LimitSource,
     /// ISO-8601 instant of the attempt that produced this row.
@@ -72,6 +100,13 @@ pub struct LimitsProvider {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub windows: Vec<Window>,
+    /// Monetary balance and spend rollups, when the provider reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<ProviderBalance>,
+    /// Account key of another row this one is derived from (a sharing parent).
+    /// Empty when the row stands alone. Never a credential.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub related_account_key: String,
     /// Derived, not sent: older than the configured refresh interval.
     #[serde(default)]
     pub stale: bool,
@@ -86,10 +121,13 @@ impl LimitsProvider {
             account_name: String::new(),
             account_email: String::new(),
             plan_label: String::new(),
+            region: String::new(),
             status,
             source,
             updated_at: None,
             windows: Vec::new(),
+            balance: None,
+            related_account_key: String::new(),
             stale: false,
         }
     }

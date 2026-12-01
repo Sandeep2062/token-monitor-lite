@@ -749,3 +749,91 @@ fn source_failures_map_to_fixed_health_statuses() {
         SourceHealthStatus::CanonicalizationFailed
     );
 }
+
+// --- watch hardening: polling fallback and root replacement ---
+
+#[test]
+fn polling_fallback_notices_an_append_without_native_events() {
+    // The watcher is in polling mode from the start, so the only way this source
+    // can be re-read is the worker's own poll tick. That is what proves the
+    // descriptor-exhaustion fallback actually delivers changes.
+    let fixture = FixtureSource::new(&claude("first", 1));
+    let store = open_store(&fixture.directory);
+    let stored = save_settings(&store, 0);
+    let (sender, receiver) = mpsc::channel();
+    let monitor = Monitor::start_polling(
+        settings(
+            stored.settings_generation,
+            vec![source(fixture.path.clone(), "s")],
+        ),
+        store.clone(),
+        move |s| {
+            sender.send(s).unwrap();
+        },
+    )
+    .unwrap();
+
+    // The first pass reads the initial line.
+    let first = receive_until(&receiver, Duration::from_secs(10), |snapshot| {
+        snapshot.canonical.totals.input >= 1
+    });
+    assert_eq!(first.watch_status, WatchStatus::Polling);
+    assert_eq!(
+        first.watch_policy.mode,
+        token_monitor_lite::watch::WatchMode::Polling
+    );
+    assert_eq!(first.watch_policy.fallbacks, 1);
+
+    // No event is delivered: the append is found by the next poll.
+    fixture.append(&claude("second", 1));
+    let second = receive_until(&receiver, Duration::from_secs(20), |snapshot| {
+        snapshot.canonical.totals.input == 2
+    });
+    assert_eq!(second.watch_status, WatchStatus::Polling);
+
+    drop(monitor);
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn a_poll_that_fails_backs_off_and_reports_degraded() {
+    // A source that cannot be read makes every poll fail. After the threshold the
+    // snapshot must say updates are unreliable rather than claim polling is fine.
+    let directory = std::env::temp_dir().join(format!(
+        "token-monitor-pollfail-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    let missing = directory.join("never.jsonl");
+    let store = open_store(&directory);
+    let stored = save_settings(&store, 0);
+    let (sender, receiver) = mpsc::channel();
+    let monitor = Monitor::start_polling(
+        settings(stored.settings_generation, vec![source(missing, "s")]),
+        store.clone(),
+        move |s| {
+            sender.send(s).unwrap();
+        },
+    )
+    .unwrap();
+
+    // Three failed polls at the backing-off intervals (2s, 4s, 8s) need room.
+    let snapshot = receive_until(&receiver, Duration::from_secs(40), |snapshot| {
+        snapshot.watch_policy.failed_polls
+            >= token_monitor_lite::watch::FAILED_POLLS_BEFORE_DEGRADED
+    });
+    assert!(snapshot.watch_policy.is_degraded());
+    assert!(
+        snapshot.watch_policy.poll_interval() > token_monitor_lite::watch::MIN_POLL_INTERVAL,
+        "a failing poll must back off"
+    );
+    assert_eq!(
+        snapshot.source_health[0].status,
+        SourceHealthStatus::ReadFailed
+    );
+
+    drop(monitor);
+    fs::remove_dir_all(&directory).unwrap();
+    store.shutdown().unwrap();
+}

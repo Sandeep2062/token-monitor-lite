@@ -4,10 +4,11 @@ on:
   workflow_dispatch:
   # Runs only when a release tag is pushed, never on an ordinary commit.
   #
-  # These jobs build an installer, install it, and uninstall it again — minutes
-  # of runner time for every push, on a project where pushes are frequent and
-  # releases are not. Tagging is the deliberate act that asks for that cost.
-  # `workflow_dispatch` stays so a branch can still be checked on demand.
+  # This job builds an installer, installs and uninstalls it, checks NTFS ACLs,
+  # long and non-ASCII paths, Credential Manager, a GUI smoke test and idle
+  # resources — many minutes of runner time. Tagging is the deliberate act that
+  # asks for that cost. `workflow_dispatch` stays so a branch can be checked on
+  # demand without cutting a tag.
   push:
     tags: ["v*"]
 
@@ -17,51 +18,88 @@ permissions:
 jobs:
   windows-x86-64:
     runs-on: windows-2022
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: 1.99.1
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+        with:
+          shared-key: windows-acceptance
+
       - name: Format
         run: cargo fmt --all -- --check
+
       - name: Check
         run: cargo check --locked --all-targets --all-features
+
       - name: Test
         run: cargo test --locked --all-targets --all-features
+
       - name: Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
       - name: Release build
         run: cargo build --locked --release --all-features
+
       - name: Install Inno Setup
         run: choco install innosetup --yes --no-progress
+
       - name: Build installer
         shell: pwsh
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging/windows/token-monitor-lite.iss
-      - name: Install and uninstall lifecycle
-        shell: pwsh
-        run: |
-          $installer = Get-ChildItem dist/*.exe | Select-Object -First 1
-          if (-not $installer) { throw "installer missing" }
-          $target = Join-Path $env:RUNNER_TEMP "token-monitor-lite-install"
-          $process = Start-Process -FilePath $installer.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$target" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "install failed: $($process.ExitCode)" }
-          if (-not (Test-Path (Join-Path $target 'token-monitor-lite.exe'))) { throw "installed binary missing" }
-          $uninstaller = Join-Path $target 'unins000.exe'
-          if (-not (Test-Path $uninstaller)) { throw "uninstaller missing" }
-          $process = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "uninstall failed: $($process.ExitCode)" }
-          if (Test-Path (Join-Path $target 'token-monitor-lite.exe')) { throw "uninstall left the binary behind" }
-      - name: Inspect artifact
-        shell: pwsh
-        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$' |
+            Select-Object -First 1).Matches.Groups[1].Value
+          if (-not $version) { throw "could not read the crate version" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" packaging/windows/token-monitor-lite.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
           Get-ChildItem dist/*.exe | ForEach-Object {
-            $hash = Get-FileHash $_.FullName -Algorithm SHA256
-            "{0} {1} bytes {2}" -f $hash.Hash.ToLower(), $_.Length, $_.Name
+            "{0} {1} bytes {2}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Length, $_.Name
           }
+
+      # The acceptance script is the substantive part: it owns the installer
+      # lifecycle, ACL, long-path, non-ASCII-path, Credential Manager, GUI and
+      # resource checks, and writes JSON evidence for the artifact below.
+      - name: Platform acceptance
+        shell: pwsh
+        run: |
+          $installer = (Get-ChildItem dist/*.exe | Select-Object -First 1).FullName
+          if (-not $installer) { throw "installer missing" }
+          $work = Join-Path $env:RUNNER_TEMP "windows-acceptance"
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          ./scripts/run-windows-acceptance.ps1 `
+            -Binary (Resolve-Path target/release/token-monitor-lite.exe).Path `
+            -Installer $installer `
+            -WorkRoot $work
+          if ($LASTEXITCODE -ne 0) { throw "acceptance failed: $LASTEXITCODE" }
+
+      # Uploaded even when a check fails: the evidence of *which* check failed is
+      # the useful part, and a failed run that uploads nothing costs a re-run.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
         with:
-          name: windows-x86-64-installer
-          path: dist/*.exe
-          if-no-files-found: error
+          name: windows-x86-64-acceptance
+          path: |
+            ${{ runner.temp }}/windows-acceptance/**
+            dist/*.exe
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Summarize
+        if: always()
+        shell: pwsh
+        run: |
+          $evidence = Join-Path $env:RUNNER_TEMP "windows-acceptance/windows-acceptance.json"
+          if (-not (Test-Path -LiteralPath $evidence)) {
+            "Windows acceptance produced no evidence file." | Out-File $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          $data = Get-Content -LiteralPath $evidence -Raw | ConvertFrom-Json
+          "| Check | Result | Detail |" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "| --- | --- | --- |" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          foreach ($check in $data.checks) {
+            "| {0} | {1} | {2} |" -f $check.name, $check.status, $check.detail |
+              Out-File $env:GITHUB_STEP_SUMMARY -Append
+          }

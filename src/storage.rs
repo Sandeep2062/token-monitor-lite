@@ -37,7 +37,7 @@ pub const BACKUP_DIRECTORY_NAME: &str = "backups";
 pub const RECOVERY_DIRECTORY_NAME: &str = "recovery";
 
 const RECOVERY_MARKER_NAME: &str = "recovery-required";
-const SCHEMA_VERSION: u32 = 50;
+const SCHEMA_VERSION: u32 = 52;
 const PARSER_CONTRACT_REVISION: &str = "gate-2a-v1";
 const COMMAND_CAPACITY: usize = 8;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
@@ -1050,6 +1050,15 @@ enum Command {
     CreateBackup {
         response: SyncSender<Result<BackupInfo, StoreError>>,
     },
+    CommitDailyHistory {
+        rows: Vec<crate::history::DailyRecord>,
+        today: chrono::NaiveDate,
+        response: SyncSender<Result<usize, StoreError>>,
+    },
+    ReadDailyHistory {
+        today: chrono::NaiveDate,
+        response: SyncSender<Result<Vec<crate::history::DailyRecord>, StoreError>>,
+    },
     Shutdown,
 }
 
@@ -1170,6 +1179,34 @@ impl StoreHandle {
 
     pub fn runtime_snapshot(&self) -> Result<Arc<PersistedRuntimeSnapshot>, StoreError> {
         Ok(self.snapshot()?.runtime.clone())
+    }
+
+    /// Replace this run's daily history rows in one transaction.
+    ///
+    /// The rows are the caller's merged view, so a write is a full replacement
+    /// within the retained window: a day the caller no longer holds is dropped,
+    /// which is how retention is applied. Daily history is deliberately separate
+    /// from the session archive — the archive may be pruned, and these totals must
+    /// survive that.
+    pub fn commit_daily_history(
+        &self,
+        rows: Vec<crate::history::DailyRecord>,
+        today: chrono::NaiveDate,
+    ) -> Result<usize, StoreError> {
+        self.inner.submit(|response| Command::CommitDailyHistory {
+            rows,
+            today,
+            response,
+        })
+    }
+
+    /// Daily history rows inside the retained window, oldest first.
+    pub fn daily_history(
+        &self,
+        today: chrono::NaiveDate,
+    ) -> Result<Vec<crate::history::DailyRecord>, StoreError> {
+        self.inner
+            .submit(|response| Command::ReadDailyHistory { today, response })
     }
 
     pub fn commit_runtime(
@@ -1357,6 +1394,18 @@ fn writer_main(
                 });
                 let _ = response.send(result);
             }
+            Command::CommitDailyHistory {
+                rows,
+                today,
+                response,
+            } => {
+                let result = commit_daily_history(&mut connection, &rows, today);
+                let _ = response.send(result);
+            }
+            Command::ReadDailyHistory { today, response } => {
+                let result = read_daily_history(&connection, today);
+                let _ = response.send(result);
+            }
             Command::CreateBackup { response } => {
                 let revision = latest
                     .read()
@@ -1457,6 +1506,8 @@ fn bootstrap(root: &Path) -> Result<(Connection, StoreSnapshot), StoreError> {
             migrate_forty_seven_to_forty_eight(&mut connection)?;
             migrate_forty_eight_to_forty_nine(&mut connection)?;
             migrate_forty_nine_to_fifty(&mut connection)?;
+            migrate_fifty_to_fifty_one(&mut connection)?;
+            migrate_fifty_one_to_fifty_two(&mut connection)?;
             let snapshot = load_snapshot(&connection)?;
             return Ok((connection, snapshot));
         }
@@ -1512,6 +1563,10 @@ fn bootstrap(root: &Path) -> Result<(Connection, StoreSnapshot), StoreError> {
         create_backup_internal(&connection, root, "pre-migration-v16", 16, 0)?;
     } else if version == 17 {
         create_backup_internal(&connection, root, "pre-migration-v17", 17, 0)?;
+    } else if version == 50 {
+        create_backup_internal(&connection, root, "pre-migration-v50", 50, 0)?;
+    } else if version == 51 {
+        create_backup_internal(&connection, root, "pre-migration-v51", 51, 0)?;
     }
     configure_connection(&connection)?;
     if version == 0 {
@@ -1605,6 +1660,12 @@ fn bootstrap(root: &Path) -> Result<(Connection, StoreSnapshot), StoreError> {
         migrate_forty_seven_to_forty_eight(&mut connection)?;
         migrate_forty_eight_to_forty_nine(&mut connection)?;
         migrate_forty_nine_to_fifty(&mut connection)?;
+    }
+    if version <= 50 {
+        migrate_fifty_to_fifty_one(&mut connection)?;
+    }
+    if version <= 51 {
+        migrate_fifty_one_to_fifty_two(&mut connection)?;
     }
     let snapshot = match load_snapshot(&connection) {
         Ok(snapshot) => snapshot,
@@ -4058,6 +4119,89 @@ fn migrate_forty_nine_to_fifty(connection: &mut Connection) -> Result<(), StoreE
     Ok(())
 }
 
+const SCHEMA_V51: &str = r#"
+CREATE TABLE runtime_sources_v51 (
+    source_id TEXT PRIMARY KEY CHECK (length(source_id) = 42),
+    format TEXT NOT NULL CHECK (format IN ('claude-jsonl', 'codex-jsonl', 'gemini-transcript', 'cursor-cache-json', 'cline-json', 'amp-json', 'droid-json', 'copilot-jsonl', 'codebuddy-jsonl', 'workbuddy-jsonl', 'pi-jsonl', 'omp-jsonl', 'senpi-jsonl', 'kimchi-jsonl', 'antigravity-jsonl', 'qwen-jsonl', 'reasonix-jsonl', 'muse-jsonl', 'mcode-jsonl', 'openclaw-jsonl', 'kimi-jsonl', 'grok-jsonl', 'commandcode-jsonl', 'zcode-jsonl', 'kiro-json', 'proma-jsonl', 'qoder-jsonl', 'qodercn-jsonl', 'dsh-jsonl', 'lmstudio-log', 'fx-usage-json', 'vibe-json', 'prime-agent-jsonl', 'jcode-json', 'mux-json', 'junie-jsonl', 'augment-json', 'gjc-jsonl', 'opencodereview-jsonl', 'trae-json', 'codebuff-json', 'freebuff-json', 'roocode-json', 'cline-task-json', 'kilo-task-json', 'copilot-chat-session-jsonl', 'copilot-cli-jsonl')),
+    client TEXT NOT NULL CHECK (length(client) BETWEEN 1 AND 64),
+    parser_pin TEXT NOT NULL CHECK (length(parser_pin) BETWEEN 1 AND 128),
+    source_generation INTEGER NOT NULL CHECK (source_generation > 0),
+    source_state TEXT NOT NULL CHECK (source_state IN ('live', 'retained')),
+    observation_count INTEGER NOT NULL CHECK (observation_count >= 0 AND observation_count <= 262144),
+    session_count INTEGER NOT NULL CHECK (session_count >= 0 AND session_count <= 10000),
+    last_observed_at INTEGER,
+    incomplete_tail INTEGER NOT NULL CHECK (incomplete_tail IN (0, 1)),
+    has_supported_usage INTEGER NOT NULL CHECK (has_supported_usage IN (0, 1)),
+    UNIQUE (source_id, source_generation)
+) STRICT;
+
+INSERT INTO runtime_sources_v51
+    (source_id, format, client, parser_pin, source_generation, source_state,
+     observation_count, session_count, last_observed_at, incomplete_tail,
+     has_supported_usage)
+SELECT source_id, format, client, parser_pin, source_generation, source_state,
+       observation_count, session_count, last_observed_at, incomplete_tail,
+       has_supported_usage
+FROM runtime_sources;
+
+DROP TABLE runtime_sources;
+ALTER TABLE runtime_sources_v51 RENAME TO runtime_sources;
+
+CREATE TABLE runtime_sqlite_sources_v51 (
+    source_id TEXT PRIMARY KEY CHECK (length(source_id) = 42),
+    format TEXT NOT NULL CHECK (format IN ('session-archive-sqlite', 'codex-local-usage-sqlite', 'opencode-sqlite', 'kilo-sqlite', 'goose-sqlite', 'hermes-sqlite', 'openclaw-sqlite', 'zed-sqlite', 'workbuddy-sqlite', 'antigravity-sqlite', 'mimo-sqlite', 'zcode-sqlite', 'catpaw-sqlite', 'qodercn-sqlite', 'cherrystudio-sqlite', 'bb-sqlite', 'unsloth-sqlite', 'devin-sqlite', 'kiro-sqlite')),
+    client TEXT NOT NULL CHECK (length(client) BETWEEN 1 AND 64),
+    parser_pin TEXT NOT NULL CHECK (length(parser_pin) BETWEEN 1 AND 128),
+    source_generation INTEGER NOT NULL CHECK (source_generation > 0),
+    source_state TEXT NOT NULL CHECK (source_state IN ('live', 'retained')),
+    observation_count INTEGER NOT NULL CHECK (observation_count >= 0 AND observation_count <= 262144),
+    retained_period_count INTEGER NOT NULL CHECK (retained_period_count >= 0 AND retained_period_count <= 10000),
+    session_count INTEGER NOT NULL CHECK (session_count >= 0 AND session_count <= 10000),
+    last_observed_at INTEGER,
+    incomplete_tail INTEGER NOT NULL CHECK (incomplete_tail IN (0, 1)),
+    has_supported_usage INTEGER NOT NULL CHECK (has_supported_usage IN (0, 1)),
+    UNIQUE (source_id, source_generation)
+) STRICT;
+
+INSERT INTO runtime_sqlite_sources_v51
+    (source_id, format, client, parser_pin, source_generation, source_state,
+     observation_count, retained_period_count, session_count, last_observed_at,
+     incomplete_tail, has_supported_usage)
+SELECT source_id, format, client, parser_pin, source_generation, source_state,
+       observation_count, retained_period_count, session_count, last_observed_at,
+       incomplete_tail, has_supported_usage
+FROM runtime_sqlite_sources;
+
+DROP TABLE runtime_sqlite_sources;
+ALTER TABLE runtime_sqlite_sources_v51 RENAME TO runtime_sqlite_sources;
+"#;
+
+fn migrate_fifty_to_fifty_one(connection: &mut Connection) -> Result<(), StoreError> {
+    sqlite(connection.pragma_update(None, "foreign_keys", false))?;
+    let migrated = (|| {
+        let transaction =
+            sqlite(connection.transaction_with_behavior(TransactionBehavior::Exclusive))?;
+        sqlite(transaction.execute_batch(SCHEMA_V51))?;
+        sqlite(transaction.execute(
+            "UPDATE schema_meta SET version = ?1, applied_at = ?2 WHERE id = 1",
+            params![51_i64, now_seconds()?],
+        ))?;
+        sqlite(transaction.pragma_update(None, "user_version", 51))?;
+        sqlite(transaction.commit())
+    })();
+    sqlite(connection.pragma_update(None, "foreign_keys", true))?;
+    migrated?;
+    let violations: i64 = sqlite(connection.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_check",
+        [],
+        |row| row.get(0),
+    ))?;
+    if violations != 0 {
+        return Err(StoreError::Sqlite);
+    }
+    Ok(())
+}
+
 fn migrate_thirty_eight_to_thirty_nine(connection: &mut Connection) -> Result<(), StoreError> {
     sqlite(connection.pragma_update(None, "foreign_keys", false))?;
     let migrated = (|| {
@@ -5369,6 +5513,134 @@ fn insert_session(
             ))?;
         }
     }
+    Ok(())
+}
+
+/// Replace the retained daily history in one transaction.
+///
+/// Whole-window replacement is intentional: the caller has already merged the
+/// capture with what it held, and the window is its retention rule. Deleting only
+/// what fell out of the window, then upserting, keeps a crash mid-write from
+/// leaving a half-replaced history.
+fn commit_daily_history(
+    connection: &mut Connection,
+    rows: &[crate::history::DailyRecord],
+    today: chrono::NaiveDate,
+) -> Result<usize, StoreError> {
+    use crate::history::daily;
+    let start = daily::window_start(today, daily::HISTORY_DAYS)
+        .map_err(|_| StoreError::Sqlite)?
+        .format("%Y-%m-%d")
+        .to_string();
+    let end = today.format("%Y-%m-%d").to_string();
+    let transaction = sqlite(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    sqlite(transaction.execute(
+        "DELETE FROM daily_history WHERE day >= ?1 AND day <= ?2",
+        params![start, end],
+    ))?;
+    // Days past the window are pruned by the same rule, so a shrinking window
+    // cannot leave an orphan behind.
+    sqlite(transaction.execute("DELETE FROM daily_history WHERE day < ?1", params![start]))?;
+    let now = now_seconds()?;
+    let mut written = 0usize;
+    {
+        let mut statement = sqlite(transaction.prepare(
+            "INSERT INTO daily_history(
+                 day, client, model, input_tokens, output_tokens, cache_read_tokens,
+                 cache_write_tokens, reasoning_tokens, timed_output_tokens,
+                 timed_duration_ms, day_state, provenance, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        ))?;
+        for row in rows {
+            let Some(day) = daily::parse_day(&row.day) else {
+                continue;
+            };
+            if !daily::in_window(day, today) {
+                continue;
+            }
+            // A day with no evidence is the absence of a row, never a stored
+            // zero: `Unknown` must not survive a round trip as a measurement.
+            if row.state == daily::DayState::Unknown {
+                continue;
+            }
+            sqlite(statement.execute(params![
+                row.day,
+                row.client,
+                row.model,
+                i64::try_from(row.tokens.input).map_err(|_| StoreError::Sqlite)?,
+                i64::try_from(row.tokens.output).map_err(|_| StoreError::Sqlite)?,
+                i64::try_from(row.tokens.cache_read).map_err(|_| StoreError::Sqlite)?,
+                i64::try_from(row.tokens.cache_write).map_err(|_| StoreError::Sqlite)?,
+                i64::try_from(row.tokens.reasoning).map_err(|_| StoreError::Sqlite)?,
+                i64::try_from(row.timed.output).map_err(|_| StoreError::Sqlite)?,
+                i64::try_from(row.timed.duration_ms).map_err(|_| StoreError::Sqlite)?,
+                row.state.id(),
+                row.provenance.id(),
+                now,
+            ]))?;
+            written += 1;
+        }
+    }
+    sqlite(transaction.commit())?;
+    Ok(written)
+}
+
+/// Read the retained daily history, oldest first.
+fn read_daily_history(
+    connection: &Connection,
+    today: chrono::NaiveDate,
+) -> Result<Vec<crate::history::DailyRecord>, StoreError> {
+    use crate::history::daily;
+    let start = daily::window_start(today, daily::HISTORY_DAYS)
+        .map_err(|_| StoreError::Sqlite)?
+        .format("%Y-%m-%d")
+        .to_string();
+    let end = today.format("%Y-%m-%d").to_string();
+    let mut statement = sqlite(connection.prepare(
+        "SELECT day, client, model, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, reasoning_tokens, timed_output_tokens,
+                timed_duration_ms, day_state, provenance
+         FROM daily_history WHERE day >= ?1 AND day <= ?2 ORDER BY day, client, model",
+    ))?;
+    let rows = sqlite(statement.query_map(params![start, end], |row| {
+        let tokens = crate::accounting::TokenCounts {
+            input: row.get::<_, i64>(3)? as u64,
+            output: row.get::<_, i64>(4)? as u64,
+            cache_read: row.get::<_, i64>(5)? as u64,
+            cache_write: row.get::<_, i64>(6)? as u64,
+            reasoning: row.get::<_, i64>(7)? as u64,
+        };
+        let state: String = row.get(10)?;
+        let provenance: String = row.get(11)?;
+        Ok(crate::history::DailyRecord {
+            day: row.get(0)?,
+            client: row.get(1)?,
+            model: row.get(2)?,
+            tokens,
+            state: daily::DayState::parse(&state).unwrap_or(daily::DayState::Observed),
+            timed: daily::TimedCounts {
+                output: row.get::<_, i64>(8)? as u64,
+                duration_ms: row.get::<_, i64>(9)? as u64,
+            },
+            provenance: daily::Provenance::parse(&provenance).unwrap_or(daily::Provenance::Live),
+        })
+    }))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(sqlite(row)?);
+    }
+    Ok(out)
+}
+
+fn migrate_fifty_one_to_fifty_two(connection: &mut Connection) -> Result<(), StoreError> {
+    let transaction = sqlite(connection.transaction_with_behavior(TransactionBehavior::Exclusive))?;
+    sqlite(transaction.execute_batch(SCHEMA_V52))?;
+    sqlite(transaction.execute(
+        "UPDATE schema_meta SET version = ?1, applied_at = ?2 WHERE id = 1",
+        params![52_i64, now_seconds()?],
+    ))?;
+    sqlite(transaction.pragma_update(None, "user_version", 52))?;
+    sqlite(transaction.commit())?;
     Ok(())
 }
 
@@ -7099,3 +7371,29 @@ fn sync_directory(path: &Path) -> Result<(), StoreError> {
 fn sync_directory(_path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
+
+/// Daily history, kept apart from the session archive.
+///
+/// One row per local day, client and model, with the timed-output counters the
+/// source reported. No rate is stored: a rate cannot be summed, so it is derived
+/// only at display from these counters.
+const SCHEMA_V52: &str = r#"
+CREATE TABLE IF NOT EXISTS daily_history (
+    day TEXT NOT NULL CHECK (length(day) = 10),
+    client TEXT NOT NULL CHECK (length(client) BETWEEN 1 AND 64),
+    model TEXT NOT NULL CHECK (length(model) BETWEEN 1 AND 4096),
+    input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
+    output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+    cache_read_tokens INTEGER NOT NULL CHECK (cache_read_tokens >= 0),
+    cache_write_tokens INTEGER NOT NULL CHECK (cache_write_tokens >= 0),
+    reasoning_tokens INTEGER NOT NULL CHECK (reasoning_tokens >= 0),
+    timed_output_tokens INTEGER NOT NULL CHECK (timed_output_tokens >= 0),
+    timed_duration_ms INTEGER NOT NULL CHECK (timed_duration_ms >= 0),
+    day_state TEXT NOT NULL CHECK (day_state IN ('observed', 'empty')),
+    provenance TEXT NOT NULL CHECK (provenance IN ('live', 'imported')),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (day, client, model)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS daily_history_day ON daily_history(day);
+"#;

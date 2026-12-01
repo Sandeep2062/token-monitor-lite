@@ -2049,7 +2049,65 @@ fn zcode_projects_and_the_cli_database_are_discovered() {
 }
 
 #[test]
-fn qodercn_projects_and_the_legacy_database_are_discovered() {
+fn international_qoder_projects_are_discovered_independently_of_qodercn() {
+    let tree = Tree::new();
+    tree.file(
+        ".qoder/projects/demo/session-a.jsonl",
+        concat!(
+            r#"{"type":"assistant","sessionId":"session-a","timestamp":"2026-06-20T10:00:05Z","message":{"id":"m1","model":"qmodel","usage":{"input_tokens":10,"cache_read_input_tokens":2,"output_tokens":5}}}"#,
+            "\n"
+        )
+        .as_bytes(),
+    );
+    // The CN root must not be read when only the international client is enabled:
+    // 0.95.0 states enabling one never implicitly scans the other.
+    tree.file(
+        ".qoder-cn/projects/demo/session-b.jsonl",
+        concat!(
+            r#"{"type":"assistant","sessionId":"session-b","timestamp":"2026-06-20T10:00:05Z","message":{"id":"m2","model":"qmodel","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+            "\n"
+        )
+        .as_bytes(),
+    );
+    // Anything that is not project JSONL is not admitted.
+    tree.file(".qoder/settings.json", b"{}");
+
+    let mut paths = tree.paths(&["qoder"]);
+    let report = discover(&paths).unwrap();
+    assert_eq!(report.sources.len(), 1);
+    let source = &report.sources[0];
+    assert_eq!(source.format, SourceFormat::QoderJsonl);
+    assert_eq!(source.session, "session-a");
+    assert!(
+        source
+            .path()
+            .ends_with(".qoder/projects/demo/session-a.jsonl")
+    );
+
+    // An explicit `QODER_CONFIG_DIR` replaces the home-relative default.
+    let elsewhere = tree.0.join("custom-qoder");
+    fs::create_dir_all(elsewhere.join("projects/other")).unwrap();
+    fs::write(
+        elsewhere.join("projects/other/session-c.jsonl"),
+        concat!(
+            r#"{"type":"assistant","sessionId":"session-c","timestamp":"2026-06-20T10:00:05Z","message":{"id":"m3","model":"qmodel","usage":{"input_tokens":7,"output_tokens":3}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    paths
+        .env_paths
+        .insert("QODER_CONFIG_DIR".to_owned(), elsewhere.clone());
+    let overridden = discover(&paths).unwrap();
+    assert_eq!(overridden.sources.len(), 1);
+    assert_eq!(overridden.sources[0].session, "session-c");
+
+    paths.enabled_clients = BTreeSet::new();
+    assert!(discover(&paths).unwrap().sources.is_empty());
+}
+
+#[test]
+fn qodercn_projects_follow_overrides_and_retire_the_legacy_database() {
     let tree = Tree::new();
     // Current lane: Claude-compatible transcripts under `~/.qoder-cn/projects`.
     tree.file(
@@ -2060,7 +2118,8 @@ fn qodercn_projects_and_the_legacy_database_are_discovered() {
         )
         .as_bytes(),
     );
-    // Legacy lane: the `chat_message` store under the app-support root.
+    // The legacy store still exists on disk: 0.95.0 retired SQLite scanning, so
+    // it must not be discovered even though it is a valid database.
     qodercn_database(
         &tree
             .0
@@ -2071,21 +2130,54 @@ fn qodercn_projects_and_the_legacy_database_are_discovered() {
 
     let mut paths = tree.paths(&["qodercn"]);
     let report = discover(&paths).unwrap();
-    assert_eq!(report.sources.len(), 2);
-    assert_eq!(
-        report
+    assert_eq!(report.sources.len(), 1);
+    assert_eq!(report.sources[0].format, SourceFormat::QodercnJsonl);
+    assert_eq!(report.sources[0].session, "session-a");
+    assert!(
+        !report
             .sources
             .iter()
-            .map(|source| source.format)
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([SourceFormat::QodercnJsonl, SourceFormat::QodercnSqlite])
+            .any(|source| source.format == SourceFormat::QodercnSqlite)
     );
-    let transcript = report
-        .sources
-        .iter()
-        .find(|source| source.format == SourceFormat::QodercnJsonl)
-        .unwrap();
-    assert_eq!(transcript.session, "session-a");
+
+    // An explicit `QODERCN_CONFIG_DIR` replaces the home-relative default and
+    // is read as `<root>/projects`.
+    let elsewhere = tree.0.join("custom-qoder-cn");
+    fs::create_dir_all(elsewhere.join("projects/other")).unwrap();
+    fs::write(
+        elsewhere.join("projects/other/session-b.jsonl"),
+        concat!(
+            r#"{"type":"assistant","sessionId":"session-b","timestamp":"2026-06-20T10:00:05Z","message":{"id":"m2","model":"qmodel","usage":{"input_tokens":7,"output_tokens":3}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    paths
+        .env_paths
+        .insert("QODERCN_CONFIG_DIR".to_owned(), elsewhere.clone());
+    let overridden = discover(&paths).unwrap();
+    assert_eq!(overridden.sources.len(), 1);
+    assert_eq!(overridden.sources[0].session, "session-b");
+
+    // `TOKEN_MONITOR_QODER_CN_PROJECTS_PATH` names the projects directory
+    // directly and takes precedence over `QODERCN_CONFIG_DIR`.
+    let direct = tree.0.join("direct-projects");
+    fs::create_dir_all(direct.join("direct")).unwrap();
+    fs::write(
+        direct.join("direct/session-c.jsonl"),
+        concat!(
+            r#"{"type":"assistant","sessionId":"session-c","timestamp":"2026-06-20T10:00:05Z","message":{"id":"m3","model":"qmodel","usage":{"input_tokens":7,"output_tokens":3}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    paths.env_paths.insert(
+        "TOKEN_MONITOR_QODER_CN_PROJECTS_PATH".to_owned(),
+        direct.clone(),
+    );
+    let precedence = discover(&paths).unwrap();
+    assert_eq!(precedence.sources.len(), 1);
+    assert_eq!(precedence.sources[0].session, "session-c");
 
     paths.enabled_clients = BTreeSet::new();
     assert!(discover(&paths).unwrap().sources.is_empty());

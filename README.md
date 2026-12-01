@@ -1,6 +1,6 @@
 # Token Monitor Lite
 
-An in-progress native Rust + Slint migration of Token Monitor 0.88.0. The current tree contains a verified native persistence, migration, settings, and credential foundation, but it is **not a feature-complete release**.
+An in-progress native Rust + Slint migration of Token Monitor 0.95.0. The current tree contains a verified native persistence, migration, settings, and credential foundation, but it is **not a feature-complete release**.
 
 ## Current status
 
@@ -57,10 +57,11 @@ See [`docs/migration/inventory.md`](docs/migration/inventory.md) for the complet
 
 ### Upstream parity
 
-Token Monitor 0.88.0 is cloned into `token-monitor/` as a **reference only** — it is not a build dependency, it is not vendored, and it is expected to be deleted once the migration is finished. Parity against it is:
+Token Monitor 0.95.0 is cloned into `token-monitor/` as a **reference only** — it is not a build dependency, it is not vendored, and it is expected to be deleted once the migration is finished. Parity against it is:
 
-- **Every one of the 42 tracked clients in `clientCatalog.js` has a reader here.** Verified against `clientSourceRegistration.js`, which is upstream's authoritative `SOURCE_MARKERS` root table, not against a list copied by hand.
-- **Eleven extra clients are present** that upstream does not track: `kimchi`, `mux`, `junie`, `augment`, `gjc`, `codebuff`, `freebuff`, `opencodereview`, `trae`, `bb`, `roocode`. These are parser modules shipped in the pinned tokscale reference (or, for `roocode`, a native reader written against Roo Code's own task-log format) but never added to Token Monitor's catalog. They are exposed here because the reader contract, the reconciliation test and the catalog must agree — a parser with no catalog entry fails that test.
+- **Every one of the 45 tracked clients in `clientCatalog.js` has a reader here.** Verified against `clientSourceRegistration.js`, which is upstream's authoritative `SOURCE_MARKERS` root table, not against a list copied by hand. The 0.95.0 pin added `qoder`, `gemini`, `junie` and `opencodereview`; see `docs/migration/drift-0.88-to-0.95.md`.
+- **Nine extra clients are present** that upstream does not track: `kimchi`, `mux`, `augment`, `gjc`, `codebuff`, `freebuff`, `trae`, `bb`, `roocode`. These are parser modules shipped in the pinned tokscale reference (or, for `roocode`, a native reader written against Roo Code's own task-log format) but never added to Token Monitor's catalog. They are exposed here because the reader contract, the reconciliation test and the catalog must agree — a parser with no catalog entry fails that test.
+- `junie` and `opencodereview` used to be in that extension list. 0.95.0 declares both, so they are now ordinary upstream rows.
 - The same is true of `crush`, `warp`, `aside` and `hindsight`: they are **not upstream clients**. Their absence is a catalog decision upstream made, not a gap here.
 
 Known remaining differences from `SOURCE_MARKERS`, left for whoever picks this up:

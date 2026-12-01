@@ -53,6 +53,42 @@ KEYS = [
     "settings.currency.modeAuto",
     "settings.currency.modeManual",
     "settings.currency.rateDefault",
+    # Home / Sessions / Trends / Models view labels. These are the upstream
+    # renderer's own view strings, so a translated window reads the same in the
+    # widget and in the native UI.
+    "views.home",
+    "views.session",
+    "views.trends",
+    "views.model",
+    "home.activity",
+    "home.models",
+    "home.sessions",
+    "home.limits",
+    "home.runningSessions",
+    "home.noHistory",
+    "home.noModels",
+    "home.noSessions",
+    "home.noLimits",
+    "sessions.search",
+    "sessions.searchNoResults",
+    "sessions.pagePrevious",
+    "sessions.pageNext",
+    "sessions.pagination",
+    "session.running",
+    "session.waiting",
+    "session.finished",
+    "session.idle",
+    "trends.empty",
+    "trends.activeDays",
+    "trends.currentStreak",
+    "trends.longestStreak",
+    "trends.activeTime",
+    "trends.peakDay",
+    "periodRange.week",
+    "periodRange.month",
+    "settings.slots.actions",
+    "settings.slots.add",
+    "settings.slots.remove",
 ]
 
 # Native-only keys: sections the upstream settings sheet does not name because
@@ -75,6 +111,43 @@ NATIVE_ONLY = {
     "Display only. Accounting stays in USD.": (
         "Display only. Accounting stays in USD."
     ),
+    # Section headings and controls the upstream sheet names differently or not
+    # at all. Listed here so a reader can see exactly which strings have no
+    # upstream translation, rather than assuming everything was translated.
+    "Main": "Main",
+    "Window": "Window",
+    "Collection": "Collection",
+    "Limits": "Limits",
+    "Subscriptions": "Subscriptions",
+    "Tracked tokens": "Tracked tokens",
+    "Model share": "Model share",
+    "Daily tracked tokens": "Daily tracked tokens",
+    "Recent sessions": "Recent sessions",
+    "Source health": "Source health",
+    "Session detail": "Session detail",
+    "Close detail": "Close detail",
+    "Search captured client, session, or model": (
+        "Search captured client, session, or model"
+    ),
+    "No sources configured": "No sources configured",
+    "Refresh sources": "Refresh sources",
+    "Previous": "Previous",
+    "Next": "Next",
+    "Activity": "Activity",
+    "Monthly": "Monthly",
+    "Unknown days are drawn distinctly and excluded from totals": (
+        "Unknown days are drawn distinctly and excluded from totals"
+    ),
+    "Select all sources": "Select all sources",
+    "Save": "Save",
+    "Cancel": "Cancel",
+    "Clients": "Clients",
+    "Timezone": "Timezone",
+    "Closing window": "Closing window",
+    "Data export": "Data export",
+    "Export now": "Export now",
+    "Provider credentials": "Provider credentials",
+    "Migration report": "Migration report",
 }
 
 

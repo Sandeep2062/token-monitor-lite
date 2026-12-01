@@ -121,6 +121,40 @@ impl Currency {
     pub fn format_nano(self, nano_usd: i128) -> String {
         self.format_from_usd(usd_from_nano(nano_usd))
     }
+
+    /// Format with an explicit per-USD rate.
+    ///
+    /// This exists for the manual override: a rate a person typed is still only
+    /// ever *displayed*, never stored in an amount, so it takes the same text-only
+    /// path as the fixed table. The rate is rejected unless it is finite and
+    /// positive, so an override can never produce `NaN` or a negative price.
+    pub fn format_from_usd_at(self, usd: f64, per_usd: f64) -> String {
+        if !(per_usd.is_finite() && per_usd > 0.0) {
+            return self.format_from_usd(usd);
+        }
+        let amount = if usd.is_finite() { usd } else { 0.0 };
+        let converted = (amount * per_usd * 1_000_000.0).round() / 1_000_000.0;
+        let digits = self.fraction_digits(converted);
+        format!("{}{converted:.digits$}", self.symbol())
+    }
+}
+
+/// A manual per-USD rate for one currency.
+///
+/// The reference keeps these as `currencyRates: { CODE: number }` and excludes
+/// USD, whose rate is 1 by definition. Only a finite positive number is accepted,
+/// which mirrors `normalizeCurrencyOverrides`.
+pub fn parse_rate_override(code: &str, value: &str) -> Option<f64> {
+    Currency::parse(code)?;
+    if code.trim().eq_ignore_ascii_case("USD") {
+        return None;
+    }
+    let rate = value.trim().parse::<f64>().ok()?;
+    if rate.is_finite() && rate > 0.0 {
+        Some(rate)
+    } else {
+        None
+    }
 }
 
 /// Nano-USD to a USD float, through the decimal rendering so a value like 0.1

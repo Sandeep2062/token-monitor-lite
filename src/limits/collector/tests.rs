@@ -14,7 +14,9 @@ use crate::credentials::{
 };
 use crate::limits::provider::LimitSource;
 use crate::limits::runtime::ProbeDeadline;
-use crate::limits::transport::RecordedTransport;
+use crate::limits::transport::{
+    HttpRequest, ProbeEndpoint, ProbeResponse, RecordedTransport, TransportFailure,
+};
 
 const CLAUDE: &str = "claude-oauth";
 const CODEX: &str = "codex-oauth";
@@ -64,6 +66,15 @@ impl LimitsTransport for CountingTransport {
             "the collector must pass the stored secret"
         );
         self.inner.fetch(endpoint, token, deadline)
+    }
+
+    fn request(
+        &self,
+        request: &HttpRequest,
+        deadline: Duration,
+    ) -> Result<ProbeResponse, TransportFailure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.request(request, deadline)
     }
 }
 
@@ -233,12 +244,51 @@ fn an_unknown_provider_is_never_probed() {
 }
 
 #[test]
-fn exactly_two_providers_are_wired() {
+fn every_registered_provider_is_wired_in_catalog_order() {
     let providers: Vec<&str> = LimitsCollector::<RecordedTransport>::targets()
         .iter()
-        .map(|target| target.endpoint.provider)
+        .map(|target| target.provider.id())
         .collect();
-    assert_eq!(providers, vec!["claude", "codex"]);
+    assert_eq!(
+        providers,
+        vec![
+            "claude",
+            "codex",
+            "opencode",
+            "cursor",
+            "antigravity",
+            "cline",
+            "factory",
+            "kimi",
+            "grok",
+            "copilot",
+            "zed",
+            "commandcode",
+            "mimo",
+            "muse",
+            "zai",
+            "zaiteam",
+            "kiro",
+            "workbuddy",
+            "qoder",
+            "deepseek",
+            "devin",
+            "minimax",
+            "mistral",
+            "typesafe",
+            "openrouter",
+            "volcengine",
+            "ollama",
+            "trae",
+            "alibaba",
+            "stepfun",
+            "notion",
+            "manus",
+            "hark",
+            "opendesign",
+            "thirdparty",
+        ]
+    );
 }
 
 #[test]

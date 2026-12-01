@@ -31,6 +31,7 @@ fn edits(theme: ThemeMode, density: Density, motion: MotionPreference) -> Settin
         motion,
         language: Language::Ja,
         currency: Currency::Twd,
+        ..SettingsEdits::default()
     }
 }
 

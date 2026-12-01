@@ -67,6 +67,38 @@ impl WindowMetric {
     }
 }
 
+/// What a window's boundary represents.
+///
+/// Mirrors `VALID_LIMIT_BOUNDARY_KINDS` in the reference's `core.js`. A reset is
+/// a quota that refills; an expiry is a grant that simply lapses; `Mixed` is a
+/// provider that reports both on the same meter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BoundaryKind {
+    Reset,
+    Expiry,
+    Mixed,
+}
+
+impl BoundaryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reset => "reset",
+            Self::Expiry => "expiry",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim() {
+            "reset" => Self::Reset,
+            "expiry" => Self::Expiry,
+            "mixed" => Self::Mixed,
+            _ => return None,
+        })
+    }
+}
+
 /// One quota window.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +129,17 @@ pub struct Window {
     /// Currency for `Spend` windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub currency: Option<String>,
+    /// Whether this window's boundary is a reset, an expiry, or both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_kind: Option<BoundaryKind>,
+    /// Provider-side identifier for the limit this window reports, when the
+    /// server distinguishes several limits of the same cadence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_id: Option<String>,
+    /// Free-text rider a provider attaches to a window (a per-grant note, a
+    /// scope). Never an identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// Extra named buckets a provider exposes beside its canonical quota.
     /// Ordered after canonical windows.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -128,6 +171,9 @@ impl Window {
             reset_description: None,
             window_minutes: None,
             currency: None,
+            boundary_kind: None,
+            limit_id: None,
+            detail: None,
             additional: false,
             show_meter: true,
         }
@@ -286,7 +332,32 @@ mod tests {
         for metric in [WindowMetric::Credits, WindowMetric::Spend] {
             assert_eq!(WindowMetric::parse(metric.as_str()), Some(metric));
         }
+        for boundary in [
+            BoundaryKind::Reset,
+            BoundaryKind::Expiry,
+            BoundaryKind::Mixed,
+        ] {
+            assert_eq!(BoundaryKind::parse(boundary.as_str()), Some(boundary));
+        }
+        assert_eq!(BoundaryKind::parse("refresh"), None);
         assert_eq!(WindowKind::parse("monthly"), None);
+    }
+
+    #[test]
+    fn boundary_kinds_round_trip() {
+        for boundary in [
+            BoundaryKind::Reset,
+            BoundaryKind::Expiry,
+            BoundaryKind::Mixed,
+        ] {
+            assert_eq!(BoundaryKind::parse(boundary.as_str()), Some(boundary));
+            let encoded = serde_json::to_string(&boundary).expect("encode boundary kind");
+            assert_eq!(encoded, format!("\"{}\"", boundary.as_str()));
+            let decoded: BoundaryKind =
+                serde_json::from_str(&encoded).expect("decode boundary kind");
+            assert_eq!(decoded, boundary);
+        }
+        assert_eq!(BoundaryKind::parse("refresh"), None);
     }
 
     #[test]

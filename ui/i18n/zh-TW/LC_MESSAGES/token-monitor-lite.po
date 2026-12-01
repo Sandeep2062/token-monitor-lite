@@ -13,6 +13,18 @@ msgstr ""
 msgid "1 USD = {rate}"
 msgstr "1 USD = {rate}"
 
+msgid "Account actions"
+msgstr "帳號操作"
+
+msgid "Active days"
+msgstr "活躍天數"
+
+msgid "Active time"
+msgstr "活躍時間"
+
+msgid "Activity"
+msgstr "活動"
+
 msgid "Appearance"
 msgstr "外觀"
 
@@ -25,6 +37,21 @@ msgstr "自動（跟隨系統）"
 msgid "CNY - Chinese Yuan"
 msgstr "CNY - 人民幣"
 
+msgid "Cancel"
+msgstr "Cancel"
+
+msgid "Clients"
+msgstr "Clients"
+
+msgid "Close detail"
+msgstr "Close detail"
+
+msgid "Closing window"
+msgstr "Closing window"
+
+msgid "Collection"
+msgstr "Collection"
+
 msgid "Comfortable"
 msgstr "Comfortable"
 
@@ -34,8 +61,17 @@ msgstr "Compact"
 msgid "Currency"
 msgstr "貨幣"
 
+msgid "Current streak"
+msgstr "連續天數"
+
+msgid "Daily tracked tokens"
+msgstr "Daily tracked tokens"
+
 msgid "Dark"
 msgstr "Dark"
+
+msgid "Data export"
+msgstr "Data export"
 
 msgid "Density"
 msgstr "Density"
@@ -52,11 +88,23 @@ msgstr "English"
 msgid "Exchange rate"
 msgstr "匯率"
 
+msgid "Export now"
+msgstr "Export now"
+
+msgid "Finished"
+msgstr "已完成"
+
 msgid "General"
 msgstr "General"
 
 msgid "HKD - Hong Kong Dollar"
 msgstr "HKD - 港幣"
+
+msgid "Home"
+msgstr "主頁"
+
+msgid "Idle"
+msgstr "閒置"
 
 msgid "Interface language"
 msgstr "介面語言"
@@ -67,8 +115,53 @@ msgstr "語言"
 msgid "Light"
 msgstr "Light"
 
+msgid "Limits"
+msgstr "額度"
+
+msgid "Longest streak"
+msgstr "最長連續"
+
+msgid "Main"
+msgstr "Main"
+
 msgid "Manual"
 msgstr "手動"
+
+msgid "Migration report"
+msgstr "Migration report"
+
+msgid "Model share"
+msgstr "Model share"
+
+msgid "Models"
+msgstr "模型"
+
+msgid "Monthly"
+msgstr "Monthly"
+
+msgid "Next"
+msgstr "Next"
+
+msgid "Next page"
+msgstr "下一頁"
+
+msgid "No live limit windows yet"
+msgstr "尚無即時額度資料"
+
+msgid "No model usage in this period"
+msgstr "此期間尚無模型使用"
+
+msgid "No sessions in this period"
+msgstr "此期間尚無會話"
+
+msgid "No sessions match “{query}”"
+msgstr "沒有符合「{query}」的會話"
+
+msgid "No sources configured"
+msgstr "No sources configured"
+
+msgid "No usage history yet"
+msgstr "尚無使用歷史"
 
 msgid "Off"
 msgstr "關閉"
@@ -76,8 +169,23 @@ msgstr "關閉"
 msgid "On"
 msgstr "開啟"
 
+msgid "Peak day"
+msgstr "峰值單日"
+
 msgid "Português (Brasil)"
-msgstr "葡萄牙語（巴西）"
+msgstr "Português (Brasil)"
+
+msgid "Previous"
+msgstr "Previous"
+
+msgid "Previous page"
+msgstr "上一頁"
+
+msgid "Provider credentials"
+msgstr "Provider credentials"
+
+msgid "Recent sessions"
+msgstr "Recent sessions"
 
 msgid "Reduce Motion"
 msgstr "減少動態效果"
@@ -85,8 +193,44 @@ msgstr "減少動態效果"
 msgid "Reduce animations, or follow the system setting."
 msgstr "減少動畫，或跟隨系統設定。"
 
+msgid "Refresh sources"
+msgstr "Refresh sources"
+
+msgid "Remove account"
+msgstr "移除帳號"
+
+msgid "Running"
+msgstr "執行中"
+
+msgid "Save"
+msgstr "Save"
+
+msgid "Search captured client, session, or model"
+msgstr "Search captured client, session, or model"
+
+msgid "Search sessions"
+msgstr "搜尋會話"
+
+msgid "Select all sources"
+msgstr "Select all sources"
+
+msgid "Session detail"
+msgstr "Session detail"
+
+msgid "Session pages"
+msgstr "會話分頁"
+
+msgid "Sessions"
+msgstr "會話"
+
 msgid "Settings"
 msgstr "Settings"
+
+msgid "Source health"
+msgstr "Source health"
+
+msgid "Subscriptions"
+msgstr "Subscriptions"
 
 msgid "System"
 msgstr "系統"
@@ -100,8 +244,35 @@ msgstr "文字大小"
 msgid "Theme"
 msgstr "Theme"
 
+msgid "This month"
+msgstr "本月"
+
+msgid "This week"
+msgstr "本星期"
+
+msgid "Timezone"
+msgstr "Timezone"
+
+msgid "Tracked tokens"
+msgstr "Tracked tokens"
+
+msgid "Trends"
+msgstr "趨勢"
+
 msgid "USD - US Dollar"
 msgstr "USD - 美金"
+
+msgid "Unknown days are drawn distinctly and excluded from totals"
+msgstr "Unknown days are drawn distinctly and excluded from totals"
+
+msgid "Waiting for you"
+msgstr "等待你回覆"
+
+msgid "Window"
+msgstr "Window"
+
+msgid "{count} running"
+msgstr "{count} 個執行中"
 
 msgid "日本語"
 msgstr "日本語"
@@ -114,3 +285,6 @@ msgstr "繁體中文"
 
 msgid "한국어"
 msgstr "한국어"
+
+msgid "＋ Add {provider} account"
+msgstr "＋ 新增 {provider} 帳號"

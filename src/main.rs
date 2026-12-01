@@ -2,6 +2,7 @@ use anyhow::Result;
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedPixelBuffer, VecModel};
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use token_monitor_lite::application::{
@@ -11,11 +12,12 @@ use token_monitor_lite::discovery::{HostPaths, resolve_paths};
 use token_monitor_lite::pricing::{self, PricingCatalog};
 use token_monitor_lite::tray;
 use token_monitor_lite::ui::{
-    ChoiceRow, HeatCell, HeatmapRow, ImportReportRow, ModelRow, MonthRow, SessionRow,
-    SettingsClientRow, SettingsSourceRow, SourceHealthRow, SourceSeverity, TrendRow, UiController,
-    UiPresentation,
+    AliasRow, ChoiceRow, ColorRow, CustomPriceRow, HeatCell, HeatmapRow, HomeModuleRow,
+    ImportReportRow, ModelRow, MonthRow, SessionRow, SettingsClientRow, SettingsSourceRow,
+    SourceHealthRow, SourceSeverity, SubscriptionRow, TrendRow, UiController, UiPresentation,
 };
 use token_monitor_lite::update::{self, InstallOutcome, UpdateCheck, UpdatePlatform};
+use token_monitor_lite::window::{RenderState, Stacking, render_state, scaled_size, should_render};
 
 slint::include_modules!();
 
@@ -71,7 +73,18 @@ fn run(
     let tray_capable = tray.is_some();
     initial_controller.set_tray_available(tray_capable);
     let controller = Arc::new(Mutex::new(initial_controller));
-    apply_presentation(&window, presentation(&controller));
+
+    // The window policy: position, size, stacking. Applied once here and again
+    // whenever a save changes it. `visibility` tracks whether the user hid the
+    // window, so the render timer can stop while it is not on screen.
+    // The global shortcut: the backend for this session and the chord currently
+    // held. A `None` guard means no chord is captured. Registration happens on the
+    // delivery pass below, once a save has committed, so an abandoned draft never
+    // grabs a key.
+    let shortcut_backend: Rc<dyn token_monitor_lite::shortcut::ShortcutBackend> =
+        Rc::from(token_monitor_lite::shortcut::for_current_session());
+    let active_shortcut: Rc<RefCell<Option<Box<dyn token_monitor_lite::shortcut::ShortcutGuard>>>> =
+        Rc::new(RefCell::new(None));
     let tray_state = RefCell::new(None::<(String, String, String)>);
     if let Some(tray_handle) = tray.as_ref() {
         let tray = tray_handle.as_ref();
@@ -79,27 +92,6 @@ fn run(
         // the backend to register one: nothing may depend on an invisible icon.
         tray.set_shown(tray_capable);
         sync_tray(tray, &tray_state, &presentation(&controller));
-        {
-            let weak = window.as_weak();
-            tray.on_open_window(move || {
-                if let Some(window) = weak.upgrade() {
-                    let _ = window.show();
-                }
-            });
-        }
-        {
-            let weak = window.as_weak();
-            tray.on_toggle_window(move || {
-                let Some(window) = weak.upgrade() else {
-                    return;
-                };
-                if window.window().is_visible() {
-                    let _ = window.hide();
-                } else {
-                    let _ = window.show();
-                }
-            });
-        }
         {
             let application = application.clone();
             let weak = window.as_weak();
@@ -139,97 +131,157 @@ fn run(
         })
     });
 
-    // The limits lane. It is created only when a provider this build can probe
-    // has a credential in the keyring, so an unconfigured install never starts a
-    // thread, never schedules a probe, and never touches the network. Its worker
-    // blocks on a condition variable until a probe is due; it does not poll.
-    let limits_worker: Option<std::rc::Rc<token_monitor_lite::limits::scheduler::LimitsWorker>> =
-        application.as_ref().and_then(|application| {
-            use token_monitor_lite::limits::collector::CredentialTickets;
-            let credentials = Arc::new(application.credentials());
-            let now_ms = limits_now_ms();
-            // One ticket allocator for the whole lane, seeded above the application's
-            // own counter so a probe read can never look stale to a settings write.
-            let tickets = CredentialTickets::new(1_000_000);
-            let mut scheduler = token_monitor_lite::limits::scheduler::Scheduler::new(
-                token_monitor_lite::limits::scheduler::INTERVAL_MS,
-            );
-            let mut enabled = 0_usize;
-            for provider in token_monitor_lite::limits::bridge::PROVIDERS {
-                if token_monitor_lite::limits::bridge::should_probe(
-                    credentials.as_ref(),
-                    provider,
-                    tickets.next(),
-                ) {
-                    scheduler.enable(provider, now_ms);
-                    enabled += 1;
-                }
+    // The limits lane. It owns the probe source even when no provider is
+    // enabled yet, so a credential saved in Settings can start the worker
+    // without restarting the application. Until then no thread is started, no
+    // probe is scheduled and nothing touches the network. The worker blocks on a
+    // condition variable until a probe is due; it does not poll.
+    let limits: Option<Rc<RefCell<LimitsCoordinator>>> = application.as_ref().map(|application| {
+        use token_monitor_lite::limits::collector::CredentialTickets;
+        let credentials = Arc::new(application.credentials());
+        let now_ms = limits_now_ms();
+        // One ticket allocator for the whole lane, seeded above the application's
+        // own counter so a probe read can never look stale to a settings write.
+        let tickets = CredentialTickets::new(1_000_000);
+        let source = Arc::new(token_monitor_lite::limits::bridge::CollectorSource::new(
+            credentials.clone(),
+            tickets.clone(),
+        ));
+        let settings = application
+            .snapshot()
+            .ok()
+            .map(|snapshot| snapshot.provider_settings.clone())
+            .unwrap_or_default();
+        source.update_settings(settings.to_probe_settings(now_ms));
+        let mut scheduler = token_monitor_lite::limits::scheduler::Scheduler::new(
+            token_monitor_lite::limits::scheduler::INTERVAL_MS,
+        );
+        let mut enabled = 0_usize;
+        let configured = application
+            .snapshot()
+            .ok()
+            .and_then(|snapshot| snapshot.settings.limit_providers.clone());
+        for provider in token_monitor_lite::limits::seeding::active_limit_providers(
+            configured.as_deref(),
+            &token_monitor_lite::limits::bridge::provider_ids(),
+        ) {
+            if token_monitor_lite::limits::bridge::should_probe(
+                credentials.as_ref(),
+                provider,
+                &tickets,
+            ) {
+                scheduler.enable(provider, now_ms);
+                enabled += 1;
             }
-            if enabled == 0 {
-                return None;
-            }
-            let source =
-                token_monitor_lite::limits::bridge::CollectorSource::new(credentials, tickets);
-            let weak = window.as_weak();
-            let controller = controller.clone();
-            Some(
-                token_monitor_lite::limits::scheduler::LimitsWorker::spawn(
-                    scheduler,
-                    Box::new(source),
-                    Box::new(move |snapshot| {
-                        let weak = weak.clone();
-                        let controller = controller.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Ok(mut controller) = controller.lock() {
-                                token_monitor_lite::limits::bridge::apply(
-                                    &mut controller,
-                                    &snapshot,
-                                    limits_now_ms(),
-                                );
-                            }
-                            if let Some(window) = weak.upgrade() {
-                                apply_presentation(&window, presentation(&controller));
-                            }
-                        });
-                    }),
-                )
-                .into(),
+        }
+        let worker = (enabled > 0).then(|| {
+            spawn_limits_worker(
+                scheduler,
+                source.clone(),
+                window.as_weak(),
+                controller.clone(),
             )
         });
+        Rc::new(RefCell::new(LimitsCoordinator {
+            source,
+            worker,
+            tickets,
+            last_probe_seq: 0,
+            credentials,
+            settings,
+        }))
+    });
 
-    let delivery_timer = slint::Timer::default();
-    let tray_for_timer = tray.clone();
-    if let Some(application) = application.clone() {
-        let weak = window.as_weak();
-        let controller = controller.clone();
-        delivery_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(100),
-            move || {
-                let changed = application.snapshot().is_ok_and(|snapshot| {
-                    let accepted = controller.lock().is_ok_and(|mut controller| {
-                        controller.accept_application_snapshot(snapshot.clone())
-                    });
-                    // Quota rows arrive on the same application snapshot, so they
-                    // are applied in the same pass: no extra timer, no extra wake.
-                    let limits_changed = controller.lock().is_ok_and(|mut controller| {
-                        token_monitor_lite::limits::bridge::apply(
-                            &mut controller,
-                            &snapshot.limits,
-                            limits_now_ms(),
-                        )
-                    });
-                    accepted || limits_changed
-                });
-                if changed && let Some(window) = weak.upgrade() {
-                    let presentation = presentation(&controller);
-                    apply_presentation(&window, presentation.clone());
-                    if let Some(tray) = tray_for_timer.as_ref() {
-                        sync_tray(tray.as_ref(), &tray_state, &presentation);
+    // `Delivery` owns the visibility cell and the tray state, so the window policy
+    // and the pass that reads them cannot disagree about either.
+    let delivery = Rc::new(Delivery::new(
+        &window,
+        &controller,
+        &tray,
+        &limits,
+        &application,
+        shortcut_backend,
+        active_shortcut,
+    ));
+    apply_window_policy(&window, &controller, delivery.visibility.as_ref());
+    apply_presentation(&window, presentation(&controller));
+    *tray_state.borrow_mut() = delivery.tray_state.borrow().clone();
+    if let Some(tray_handle) = tray.as_ref() {
+        let tray = tray_handle.as_ref();
+        {
+            let weak = window.as_weak();
+            let controller = controller.clone();
+            let delivery = Rc::clone(&delivery);
+            tray.on_open_window(move || {
+                if let Some(window) = weak.upgrade() {
+                    if let Ok(mut controller) = controller.lock() {
+                        controller.set_window_hidden(false);
                     }
+                    apply_window_policy(&window, &controller, delivery.visibility.as_ref());
                 }
-            },
-        );
+            });
+        }
+        {
+            let weak = window.as_weak();
+            let controller = controller.clone();
+            let delivery = Rc::clone(&delivery);
+            tray.on_toggle_window(move || {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                let hidden = !window.window().is_visible();
+                if let Ok(mut controller) = controller.lock() {
+                    controller.set_window_hidden(hidden);
+                }
+                apply_window_policy(&window, &controller, delivery.visibility.as_ref());
+            });
+        }
+    }
+
+    // The delivery pass is driven by the application, not by a timer.
+    //
+    // A publish posts one wakeup to Slint's event loop and the pass runs once.
+    // There is no repeating tick on the normal path, so an idle window costs
+    // nothing: no timer firing, no loop iteration, no counter load. Repeated
+    // publishes before the loop reaches us collapse, so a rescan committing a
+    // hundred sources still repaints once.
+    //
+    // A slow single-shot safety net remains: a lost wakeup would otherwise freeze
+    // the UI silently, which is far worse than one wakeup every half minute. It
+    // re-arms only after firing.
+    if let Some(application) = application.as_ref() {
+        // The observer runs on the worker thread and must be `Send`, but the owner
+        // of the window is an `Rc` that lives on the event-loop thread. So the
+        // observer posts a closure that *looks the delivery up on the event-loop
+        // thread* where it is allowed to exist. Only the thread-local lookup
+        // crosses the boundary; nothing else does.
+        let _ = slint::invoke_from_event_loop(|| {});
+        application.set_observer(Arc::new(|| {
+            let _ = slint::invoke_from_event_loop(|| {
+                DELIVERY.with(|slot| {
+                    if let Some(delivery) = slot.borrow().as_ref() {
+                        delivery.deliver();
+                    }
+                });
+            });
+        }));
+        DELIVERY.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&delivery)));
+
+        // A pass right away, so the window paints the snapshot that already exists.
+        // The application may have published before this registration — the first
+        // scan often completes first — and an event-driven UI would otherwise show
+        // the persisted state until the next publish.
+        // Already on the event-loop thread here, so this is a direct call rather
+        // than a posted closure — and it must be, because the `Rc` cannot cross.
+        delivery.deliver();
+        // The safety net: a single-shot timer that re-arms itself. The timer and
+        // the closure that arms it are kept together so the loop lives as long as
+        // the window, and neither outlives it.
+        let safety = Rc::new(SafetyNet {
+            timer: slint::Timer::default(),
+            delivery: Rc::clone(&delivery),
+        });
+        safety.arm();
     }
 
     {
@@ -358,20 +410,142 @@ fn run(
                 });
             }};
         }
+        macro_rules! text_handler {
+            ($callback:ident, $setter:ident) => {{
+                let weak = window.as_weak();
+                let controller = controller.clone();
+                window.$callback(move |value| {
+                    if let Ok(mut controller) = controller.lock() {
+                        controller.$setter(&value);
+                    }
+                    if let Some(window) = weak.upgrade() {
+                        apply_presentation(&window, presentation(&controller));
+                    }
+                });
+            }};
+        }
+        macro_rules! bool_handler {
+            ($callback:ident, $setter:ident) => {{
+                let weak = window.as_weak();
+                let controller = controller.clone();
+                window.$callback(move |value| {
+                    if let Ok(mut controller) = controller.lock() {
+                        controller.$setter(value);
+                    }
+                    if let Some(window) = weak.upgrade() {
+                        apply_presentation(&window, presentation(&controller));
+                    }
+                });
+            }};
+        }
         choice_handler!(on_theme_changed, set_theme);
         choice_handler!(on_density_changed, set_density);
         choice_handler!(on_motion_changed, set_motion);
         choice_handler!(on_currency_changed, set_currency);
         choice_handler!(on_language_changed, set_language);
+        choice_handler!(on_rate_mode_changed, set_rate_mode);
+        choice_handler!(on_units_changed, set_units);
+        choice_handler!(on_window_behavior_changed, set_window_behavior);
+        choice_handler!(on_tray_content_changed, set_tray_content);
+        choice_handler!(on_alias_grouping_changed, set_alias_grouping);
+        choice_handler!(on_limits_refresh_mode_changed, set_limits_refresh_mode);
+        text_handler!(on_currency_rate_changed, set_currency_rate);
+        text_handler!(on_window_shortcut_changed, set_window_shortcut);
+        {
+            let weak = window.as_weak();
+            let controller = controller.clone();
+            let config_home = config_home_for_autostart();
+            window.on_start_at_login_changed(move |enabled| {
+                if let Ok(mut controller) = controller.lock() {
+                    controller.set_start_at_login(enabled);
+                }
+                // Apply to the OS now, and record what it actually did. The draft
+                // still needs Save, but autostart is an OS state, so asking for it
+                // and reporting failure is more honest than a silent no-op.
+                let applied = apply_autostart(&config_home, enabled);
+                if let Ok(mut controller) = controller.lock() {
+                    controller.set_start_at_login_applied(applied);
+                }
+                if let Some(window) = weak.upgrade() {
+                    apply_presentation(&window, presentation(&controller));
+                }
+            });
+        }
+        bool_handler!(on_tray_mode_changed, set_tray_mode);
+        bool_handler!(on_limits_enabled_changed, set_limits_enabled);
+        bool_handler!(on_show_limit_used_changed, set_show_limit_used);
+        bool_handler!(on_mask_limit_emails_changed, set_mask_limit_emails);
+        {
+            let weak = window.as_weak();
+            let controller = controller.clone();
+            window.on_home_module_moved(move |id, delta| {
+                if let Ok(mut controller) = controller.lock() {
+                    controller.move_home_module(&id, delta);
+                }
+                if let Some(window) = weak.upgrade() {
+                    apply_presentation(&window, presentation(&controller));
+                }
+            });
+        }
+        {
+            let weak = window.as_weak();
+            let controller = controller.clone();
+            window.on_home_module_toggled(move |id| {
+                if let Ok(mut controller) = controller.lock() {
+                    controller.toggle_home_module(&id);
+                }
+                if let Some(window) = weak.upgrade() {
+                    apply_presentation(&window, presentation(&controller));
+                }
+            });
+        }
+        {
+            let weak = window.as_weak();
+            let controller = controller.clone();
+            window.on_theme_color_changed(move |key, value| {
+                if let Ok(mut controller) = controller.lock() {
+                    controller.set_theme_color(&key, &value);
+                }
+                if let Some(window) = weak.upgrade() {
+                    apply_presentation(&window, presentation(&controller));
+                }
+            });
+        }
+        {
+            let weak = window.as_weak();
+            let controller = controller.clone();
+            window.on_background_opacity_changed(move |value| {
+                if let Ok(mut controller) = controller.lock() {
+                    controller.set_background_opacity(value);
+                }
+                if let Some(window) = weak.upgrade() {
+                    apply_presentation(&window, presentation(&controller));
+                }
+            });
+        }
+        {
+            let weak = window.as_weak();
+            let controller = controller.clone();
+            window.on_limits_refresh_seconds_changed(move |value| {
+                if let Ok(mut controller) = controller.lock() {
+                    let seconds = u64::try_from(value).unwrap_or(0);
+                    controller.set_limits_refresh_seconds(seconds);
+                }
+                if let Some(window) = weak.upgrade() {
+                    apply_presentation(&window, presentation(&controller));
+                }
+            });
+        }
     }
 
     {
         let application = application.clone();
         let weak_tray = tray.as_ref().map(std::rc::Rc::downgrade);
-        // Held until the window closes: dropping the worker stops its thread.
-        let limits_worker = limits_worker.clone();
+        // Held until the window closes: dropping the coordinator stops its worker.
+        let limits = limits.clone();
+        let controller_for_close = controller.clone();
         window.window().on_close_requested(move || {
-            let _holds_limits_worker = &limits_worker;
+            let _holds_limits = &limits;
             let hides_to_tray = tray_capable
                 && application.as_ref().is_some_and(|application| {
                     application
@@ -379,6 +553,11 @@ fn run(
                         .is_ok_and(|snapshot| snapshot.settings.close_to_tray)
                 });
             if hides_to_tray {
+                // The window is hidden but the application keeps running. The
+                // render gate must stop drawing, or a hidden window keeps painting.
+                if let Ok(mut controller) = controller_for_close.lock() {
+                    controller.set_window_hidden(true);
+                }
                 return CloseRequestResponse::HideWindow;
             }
             if let Some(tray) = weak_tray.as_ref().and_then(std::rc::Weak::upgrade) {
@@ -508,7 +687,7 @@ fn run(
         let weak = window.as_weak();
         let controller = controller.clone();
         let application = application.clone();
-        let limits = limits_worker.clone();
+        let limits = limits.clone();
         window.on_refresh(move || {
             if let Some(application) = application.as_ref()
                 && let Err(error) = application.submit(ApplicationCommand::Refresh)
@@ -517,9 +696,12 @@ fn run(
             }
             // A person pressing Refresh is an explicit probe reason. It is not a
             // reason a hover or a focus can produce.
-            if let Some(limits) = limits.as_ref() {
-                for provider in token_monitor_lite::limits::bridge::PROVIDERS {
-                    limits.request(provider, token_monitor_lite::limits::Trigger::Manual);
+            if let Some(limits) = limits.as_ref()
+                && let Ok(coordinator) = limits.try_borrow()
+                && let Some(worker) = coordinator.worker.as_ref()
+            {
+                for provider in token_monitor_lite::limits::bridge::provider_ids() {
+                    worker.request(provider, token_monitor_lite::limits::Trigger::Manual);
                 }
             }
         });
@@ -594,7 +776,8 @@ fn run(
                 .ok()
                 .and_then(|controller| controller.settings_save_draft());
             if let (Some(application), Some(draft)) = (application.as_ref(), draft)
-                && let Err(error) = application.submit(ApplicationCommand::SaveSettings(draft))
+                && let Err(error) =
+                    application.submit(ApplicationCommand::SaveSettings(Box::new(draft)))
             {
                 show_submit_error(&weak, &controller, error);
             }
@@ -621,6 +804,84 @@ fn run(
             }
         });
     }
+    {
+        let weak = window.as_weak();
+        let controller = controller.clone();
+        window.on_select_limit_provider(move |provider| {
+            if let Ok(mut controller) = controller.lock() {
+                controller.select_limit_provider(&provider);
+            }
+            if let Some(window) = weak.upgrade() {
+                apply_presentation(&window, presentation(&controller));
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let controller = controller.clone();
+        window.on_limit_credential_edited(move |logical_id, value| {
+            if let Ok(mut controller) = controller.lock() {
+                controller.set_limit_credential_field(&logical_id, &value);
+            }
+            if let Some(window) = weak.upgrade() {
+                apply_presentation(&window, presentation(&controller));
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let controller = controller.clone();
+        window.on_limit_setting_edited(move |key, value| {
+            if let Ok(mut controller) = controller.lock() {
+                controller.set_limit_setting(&key, &value);
+            }
+            if let Some(window) = weak.upgrade() {
+                apply_presentation(&window, presentation(&controller));
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let controller = controller.clone();
+        let application = application.clone();
+        // The command carries only a `CredentialMaterial`, whose `Debug` prints
+        // `[redacted]`; the value itself lives in the keyring after the write.
+        window.on_save_limit_credentials(move || {
+            let command = controller.lock().ok().and_then(|mut controller| {
+                match controller.save_limit_credentials_command() {
+                    Ok(command) => Some(command),
+                    Err(notice) => {
+                        controller.set_command_notice(&notice);
+                        None
+                    }
+                }
+            });
+            if let Some(window) = weak.upgrade() {
+                apply_presentation(&window, presentation(&controller));
+            }
+            if let (Some(application), Some(command)) = (application.as_ref(), command)
+                && let Err(error) = application.submit(command)
+            {
+                show_submit_error(&weak, &controller, error);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let controller = controller.clone();
+        let application = application.clone();
+        window.on_clear_limit_credentials(move || {
+            let command = controller
+                .lock()
+                .ok()
+                .and_then(|mut controller| controller.clear_limit_credentials_command());
+            if let (Some(application), Some(command)) = (application.as_ref(), command)
+                && let Err(error) = application.submit(command)
+            {
+                show_submit_error(&weak, &controller, error);
+            }
+        });
+    }
 
     // `ComponentHandle::run` used to show the window as part of starting the
     // loop. `run_event_loop_until_quit` does not: it runs until something asks it
@@ -631,8 +892,6 @@ fn run(
     if let Some(mut handle) = pricing_handle {
         handle.stop();
     }
-    delivery_timer.stop();
-    drop(delivery_timer);
     drop(window);
     let shutdown_result = application.map_or(Ok(()), ApplicationService::shutdown);
     event_loop_result.map_err(anyhow::Error::from)?;
@@ -680,8 +939,308 @@ fn show_submit_error(
 /// One tick per minute matches the default cadence; the application owns the
 /// actual interval and the does-it-change check, so this is only how often it is
 /// asked. A tick that is not due costs a mutex and a comparison.
+/// How often the safety net fires when no publish arrives.
+///
+/// The normal path is event-driven, so this is not a polling cadence: it exists
+/// only so a lost wakeup cannot freeze the UI silently. 30 s keeps a frozen window
+/// from lasting more than half a minute while costing one wakeup per interval.
+const SAFETY_TICK_SECONDS: u64 = 30;
+
+thread_local! {
+    /// The delivery pass, reachable from a closure posted to the event loop.
+    ///
+    /// A `slint::invoke_from_event_loop` closure must be `Send`, so it cannot carry
+    /// the `Rc<Delivery>` that owns the window. It carries nothing and looks the
+    /// pass up here instead — on the thread where the `Rc` legitimately lives.
+    static DELIVERY: RefCell<Option<Rc<Delivery>>> = const { RefCell::new(None) };
+}
+
+/// The self-re-arming safety net behind the delivery pass.
+///
+/// A `slint::Timer` cannot capture itself, so the re-arm is expressed by holding a
+/// weak reference to the shared struct: when the window is gone the next arm is a
+/// no-op and the chain ends.
+struct SafetyNet {
+    timer: slint::Timer,
+    delivery: Rc<Delivery>,
+}
+
+impl SafetyNet {
+    fn arm(self: &Rc<Self>) {
+        self.arm_after(Duration::from_secs(SAFETY_TICK_SECONDS));
+    }
+
+    fn arm_after(self: &Rc<Self>, delay: Duration) {
+        let weak = Rc::downgrade(self);
+        self.timer
+            .start(slint::TimerMode::SingleShot, delay, move || {
+                let Some(net) = weak.upgrade() else {
+                    return;
+                };
+                net.delivery.deliver();
+                net.arm();
+            });
+    }
+}
+
+/// One coalesced delivery pass.
+///
+/// Owned by the event loop. The application's publish observer posts into it, and
+/// the safety timer calls it directly, so both paths run the same code on the same
+/// thread.
+struct Delivery {
+    window: slint::Weak<AppWindow>,
+    controller: Arc<Mutex<UiController>>,
+    tray: Option<Rc<TrayIcon>>,
+    limits: Option<Rc<RefCell<LimitsCoordinator>>>,
+    application: Option<ApplicationService>,
+    shortcut_backend: Rc<dyn token_monitor_lite::shortcut::ShortcutBackend>,
+    active_shortcut: Rc<RefCell<Option<Box<dyn token_monitor_lite::shortcut::ShortcutGuard>>>>,
+    visibility: Rc<std::cell::Cell<RenderState>>,
+    tray_state: Rc<RefCell<Option<(String, String, String)>>>,
+}
+
+impl Delivery {
+    fn new(
+        window: &AppWindow,
+        controller: &Arc<Mutex<UiController>>,
+        tray: &Option<Rc<TrayIcon>>,
+        limits: &Option<Rc<RefCell<LimitsCoordinator>>>,
+        application: &Option<ApplicationService>,
+        shortcut_backend: Rc<dyn token_monitor_lite::shortcut::ShortcutBackend>,
+        active_shortcut: Rc<RefCell<Option<Box<dyn token_monitor_lite::shortcut::ShortcutGuard>>>>,
+    ) -> Self {
+        let tray_state = tray
+            .as_ref()
+            .map(|_| RefCell::new(None::<(String, String, String)>))
+            .unwrap_or_default();
+        Self {
+            window: window.as_weak(),
+            controller: Arc::clone(controller),
+            tray: tray.clone(),
+            limits: limits.clone(),
+            application: application.clone(),
+            shortcut_backend,
+            active_shortcut,
+            visibility: Rc::new(std::cell::Cell::new(RenderState::Visible)),
+            tray_state: Rc::new(tray_state),
+        }
+    }
+
+    fn deliver(&self) {
+        // A hidden window does no work at all: no snapshot, no presentation, no
+        // paint. This is what makes tray-only mode near zero CPU.
+        if !should_render(self.visibility.get()) {
+            return;
+        }
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let snapshot = self
+            .application
+            .as_ref()
+            .and_then(|app| app.snapshot().ok());
+        // Keep the global shortcut in step with the committed settings. Done here
+        // so a save that never landed cannot leave a key grabbed.
+        if let Some(snapshot) = snapshot.as_ref()
+            && let Ok(mut controller) = self.controller.lock()
+        {
+            let wanted = snapshot
+                .settings
+                .appearance
+                .window_shortcut
+                .as_ref()
+                .map(|shortcut| shortcut.to_string_chord());
+            let held = self
+                .active_shortcut
+                .borrow()
+                .as_ref()
+                .map(|guard| guard.chord().to_owned());
+            if wanted != held {
+                // Release first: re-grabbing the same chord would otherwise be
+                // refused by our own registry (and by the OS).
+                *self.active_shortcut.borrow_mut() = None;
+                if let Some(shortcut) = snapshot.settings.appearance.window_shortcut.as_ref() {
+                    match self.shortcut_backend.register(shortcut) {
+                        Ok(guard) => *self.active_shortcut.borrow_mut() = Some(guard),
+                        Err(error) => controller.set_shortcut_notice(error.to_string()),
+                    }
+                } else {
+                    controller.set_shortcut_notice("");
+                }
+            }
+        }
+        // A credential save or clear stamped by the application is acted on here:
+        // the matching provider is enabled and probed once, or disabled and its
+        // bars cleared.
+        let credential_changed = match (snapshot.as_ref(), self.limits.as_ref()) {
+            (Some(snapshot), Some(limits)) => apply_credential_event(
+                limits,
+                snapshot,
+                self.window.clone(),
+                self.controller.clone(),
+            ),
+            _ => false,
+        };
+        let changed = snapshot.is_some_and(|snapshot| {
+            let accepted = self.controller.lock().is_ok_and(|mut controller| {
+                controller.accept_application_snapshot(snapshot.clone())
+            });
+            // Quota rows arrive on the same application snapshot, so they are
+            // applied in the same pass: no extra wake.
+            let limits_changed = self.controller.lock().is_ok_and(|mut controller| {
+                token_monitor_lite::limits::bridge::apply(
+                    &mut controller,
+                    &snapshot.limits,
+                    limits_now_ms(),
+                )
+            });
+            accepted || limits_changed
+        });
+        if changed || credential_changed {
+            let presentation = presentation(&self.controller);
+            apply_presentation(&window, presentation.clone());
+            if let Some(tray) = self.tray.as_ref() {
+                sync_tray(tray.as_ref(), self.tray_state.as_ref(), &presentation);
+            }
+        }
+    }
+}
+
 fn export_tick_seconds() -> u64 {
     token_monitor_lite::export::schedule::DEFAULT_INTERVAL_SECONDS
+}
+
+/// The limits lane's shared state.
+///
+/// The source outlives the worker: a credential saved in Settings starts the
+/// worker later, and a provider whose credential is cleared is disabled without
+/// stopping the lane.
+struct LimitsCoordinator {
+    source: Arc<token_monitor_lite::limits::bridge::CollectorSource>,
+    worker: Option<token_monitor_lite::limits::scheduler::LimitsWorker>,
+    tickets: token_monitor_lite::limits::collector::CredentialTickets,
+    last_probe_seq: u64,
+    credentials: Arc<token_monitor_lite::credentials::CredentialService>,
+    settings: token_monitor_lite::config::ProviderLimitsSettings,
+}
+
+impl LimitsCoordinator {
+    /// Replace the probe settings when a save changed them.
+    fn apply_settings(&mut self, settings: &token_monitor_lite::config::ProviderLimitsSettings) {
+        if &self.settings == settings {
+            return;
+        }
+        self.settings = settings.clone();
+        self.source
+            .update_settings(settings.to_probe_settings(limits_now_ms()));
+    }
+}
+
+/// Lets the worker hold the shared source without owning it.
+struct SharedProbeSource(Arc<token_monitor_lite::limits::bridge::CollectorSource>);
+
+impl token_monitor_lite::limits::scheduler::ProbeSource for SharedProbeSource {
+    fn probe(
+        &self,
+        provider: &str,
+        deadline: token_monitor_lite::limits::ProbeDeadline,
+    ) -> Vec<token_monitor_lite::limits::Attempt> {
+        <token_monitor_lite::limits::bridge::CollectorSource as token_monitor_lite::limits::scheduler::ProbeSource>::probe(
+            self.0.as_ref(),
+            provider,
+            deadline,
+        )
+    }
+}
+
+fn spawn_limits_worker(
+    scheduler: token_monitor_lite::limits::scheduler::Scheduler,
+    source: Arc<token_monitor_lite::limits::bridge::CollectorSource>,
+    weak: slint::Weak<AppWindow>,
+    controller: Arc<Mutex<UiController>>,
+) -> token_monitor_lite::limits::scheduler::LimitsWorker {
+    token_monitor_lite::limits::scheduler::LimitsWorker::spawn(
+        scheduler,
+        Box::new(SharedProbeSource(source)),
+        Box::new(move |snapshot| {
+            let weak = weak.clone();
+            let controller = controller.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Ok(mut controller) = controller.lock() {
+                    token_monitor_lite::limits::bridge::apply(
+                        &mut controller,
+                        &snapshot,
+                        limits_now_ms(),
+                    );
+                }
+                if let Some(window) = weak.upgrade() {
+                    apply_presentation(&window, presentation(&controller));
+                }
+            });
+        }),
+    )
+}
+
+/// Act on a credential save or clear the application stamped.
+///
+/// A save enables and probes that exact provider; a clear disables it and drops
+/// its bars. A provider is never substituted for another: the event names one.
+fn apply_credential_event(
+    limits: &Rc<RefCell<LimitsCoordinator>>,
+    snapshot: &token_monitor_lite::application::ApplicationSnapshot,
+    weak: slint::Weak<AppWindow>,
+    controller: Arc<Mutex<UiController>>,
+) -> bool {
+    let Ok(mut coordinator) = limits.try_borrow_mut() else {
+        return false;
+    };
+    coordinator.apply_settings(&snapshot.provider_settings);
+    let Some((seq, provider)) = snapshot.credential_probe_event.as_ref() else {
+        return false;
+    };
+    if *seq <= coordinator.last_probe_seq {
+        return false;
+    }
+    coordinator.last_probe_seq = *seq;
+    let configured = token_monitor_lite::limits::bridge::should_probe(
+        coordinator.credentials.as_ref(),
+        provider,
+        &coordinator.tickets,
+    );
+    if configured {
+        let now_ms = limits_now_ms();
+        if coordinator.worker.is_none() {
+            let mut scheduler = token_monitor_lite::limits::scheduler::Scheduler::new(
+                token_monitor_lite::limits::scheduler::INTERVAL_MS,
+            );
+            scheduler.enable(provider, now_ms);
+            coordinator.worker = Some(spawn_limits_worker(
+                scheduler,
+                coordinator.source.clone(),
+                weak,
+                controller.clone(),
+            ));
+        }
+        if let Some(worker) = coordinator.worker.as_ref() {
+            worker.enable(provider, now_ms);
+            worker.request(
+                provider,
+                token_monitor_lite::limits::Trigger::CredentialSaved,
+            );
+        }
+        false
+    } else {
+        let Some(worker) = coordinator.worker.as_ref() else {
+            return false;
+        };
+        let cleared = worker.disable_and_clear(provider);
+        let snapshot = worker.snapshot();
+        let applied = controller.lock().is_ok_and(|mut controller| {
+            token_monitor_lite::limits::bridge::apply(&mut controller, &snapshot, limits_now_ms())
+        });
+        cleared || applied
+    }
 }
 
 /// Wall clock for the limits lane.
@@ -740,6 +1299,90 @@ fn apply_appearance(window: &AppWindow, presentation: &UiPresentation) {
     } else {
         let _ = slint::select_bundled_translation("en");
     }
+}
+
+/// Apply the committed window policy: stacking, size and the render gate.
+///
+/// This is the only place `winit`/Slint window calls are driven from the policy,
+/// so a change to "what the window should do" stays in [`token_monitor_lite::window`]
+/// and this function only executes it.
+/// The XDG config home for a Linux autostart entry, or a neutral path elsewhere.
+fn config_home_for_autostart() -> PathBuf {
+    if let Some(value) = std::env::var_os("XDG_CONFIG_HOME")
+        && PathBuf::from(&value).is_absolute()
+    {
+        return PathBuf::from(value);
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join(".config")
+}
+
+/// Ask the OS to set or clear autostart, returning whether it actually took.
+fn apply_autostart(config_home: &std::path::Path, enabled: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let autostart = token_monitor_lite::autostart::for_current_platform(config_home);
+    autostart.set_enabled(&exe, enabled).unwrap_or(false)
+}
+
+fn apply_window_policy(
+    window: &AppWindow,
+    controller: &Arc<Mutex<UiController>>,
+    visibility: &std::cell::Cell<RenderState>,
+) {
+    let (behavior, scale, hidden, tray_mode) = match controller.lock() {
+        Ok(controller) => {
+            let presentation = controller.presentation();
+            (
+                presentation.window.behavior,
+                presentation.window.scale,
+                presentation.window.hidden_by_user,
+                presentation.window.tray_mode,
+            )
+        }
+        Err(_) => return,
+    };
+
+    // Stacking: floating is always-on-top; desktop is a lower level the platform
+    // layer would apply if it supported one, so here it is simply not-on-top.
+    let stacking = Stacking::from_behavior(behavior);
+    window.set_window_always_on_top(stacking.always_on_top());
+
+    // Size: the scale multiplies the logical size. A zero dimension keeps Slint's
+    // own preferred size rather than producing a degenerate window.
+    if let Some((width, height)) = scaled_size(1180, 760, scale) {
+        window
+            .window()
+            .set_size(slint::PhysicalSize::new(width, height));
+    }
+
+    // Visibility + render gate. A hidden window is hidden, and the delivery pass
+    // stops; a visible one resumes it, repainting at once so the window is not
+    // showing a stale frame from before it was hidden.
+    let was_visible = visibility.get() == RenderState::Visible;
+    let state = render_state(hidden, true, tray::tray_capable());
+    visibility.set(state);
+    match state {
+        RenderState::Hidden => {
+            let _ = window.hide();
+        }
+        RenderState::Visible => {
+            if !window.window().is_visible() {
+                let _ = window.show();
+            }
+            // Showing again repaints now. While hidden the publish counter kept
+            // advancing, so the delivery pass would otherwise suppress the first
+            // frame — up to a second of stale pixels.
+            if !was_visible {
+                let presentation = presentation(controller);
+                apply_presentation(window, presentation);
+            }
+        }
+    }
+    let _ = tray_mode;
 }
 
 fn apply_presentation(window: &AppWindow, presentation: UiPresentation) {
@@ -828,10 +1471,55 @@ fn apply_presentation(window: &AppWindow, presentation: UiPresentation) {
     window.set_motion_options(choice_model(presentation.settings.motion_options));
     window.set_currency_options(choice_model(presentation.settings.currency_options));
     window.set_language_options(choice_model(presentation.settings.language_options));
+    window.set_home_module_rows(home_module_model(presentation.settings.home_module_rows));
+    window.set_currency_rate_mode_options(choice_model(
+        presentation.settings.currency_rate_mode_options,
+    ));
+    window.set_currency_rate_summary(presentation.settings.currency_rate_summary.into());
+    window.set_currency_rate_draft(presentation.settings.currency_rate_draft.into());
+    window.set_unit_options(choice_model(presentation.settings.unit_options));
+    window.set_unit_summary(presentation.settings.unit_summary.into());
+    window.set_window_behavior_options(choice_model(presentation.settings.window_behavior_options));
+    window.set_tray_mode(presentation.settings.tray_mode);
+    window.set_tray_content_options(choice_model(presentation.settings.tray_content_options));
+    window.set_background_opacity(presentation.settings.background_opacity);
+    window.set_color_rows(color_model(presentation.settings.color_rows));
+    window.set_alias_grouping_options(choice_model(presentation.settings.alias_grouping_options));
+    window.set_alias_rows(alias_model(presentation.settings.alias_rows));
+    window.set_custom_price_rows(custom_price_model(presentation.settings.custom_price_rows));
+    window.set_limits_enabled(presentation.settings.limits_enabled);
+    window.set_limits_refresh_mode_options(choice_model(
+        presentation.settings.limits_refresh_mode_options,
+    ));
+    window.set_limits_refresh_seconds(
+        i32::try_from(presentation.settings.limits_refresh_ms / 1_000).unwrap_or(300),
+    );
+    window.set_show_limit_used(presentation.settings.show_limit_used);
+    window.set_mask_limit_emails(presentation.settings.mask_limit_emails);
+    window.set_subscription_rows(subscription_model(presentation.settings.subscription_rows));
+    window.set_start_at_login(presentation.settings.start_at_login);
+    window.set_start_at_login_applied(presentation.settings.start_at_login_applied);
+    window.set_window_shortcut(presentation.settings.window_shortcut.into());
+    window.set_window_shortcut_notice(presentation.settings.window_shortcut_notice.into());
     window.set_appearance_summary(presentation.settings.appearance_summary.into());
     window.set_currency_summary(presentation.settings.currency_summary.into());
     window.set_language_summary(presentation.settings.language_summary.into());
     window.set_settings_warnings(presentation.settings.settings_warnings.into());
+    window.set_limit_providers(limit_provider_model(presentation.settings.limit_providers));
+    window.set_selected_limit_provider(presentation.settings.selected_limit_provider.into());
+    window.set_limit_credential_fields(limit_credential_field_model(
+        presentation.settings.limit_credential_fields,
+    ));
+    window.set_limit_setting_options(limit_setting_option_model(
+        presentation.settings.limit_setting_options,
+    ));
+    window.set_volcengine_region_draft(presentation.settings.volcengine_region_draft.into());
+    window.set_volcengine_agent_region_draft(
+        presentation.settings.volcengine_agent_region_draft.into(),
+    );
+    window.set_limit_credential_notice(presentation.settings.limit_credential_notice.into());
+    window.set_limit_credential_save_enabled(presentation.settings.limit_credential_save_enabled);
+    window.set_limit_credential_clear_enabled(presentation.settings.limit_credential_clear_enabled);
 }
 
 /// Render the badge bitmap Slint hands to the platform tray backend.
@@ -957,6 +1645,9 @@ fn session_model(rows: Vec<SessionRow>) -> ModelRc<SessionRowData> {
                 selection_key: row.selection_key.into(),
                 client: row.identity.client.into(),
                 session: row.identity.session.into(),
+                title: row.title.into(),
+                project: row.project.into(),
+                group: row.group.into(),
                 model: row.identity.model.into(),
                 last_activity: row.last_activity.into(),
                 input: row.input.into(),
@@ -977,6 +1668,120 @@ fn trend_model(rows: Vec<TrendRow>) -> ModelRc<TrendRowData> {
                 label: row.label.into(),
                 total: row.total.into(),
                 permille: row.permille,
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn limit_provider_model(
+    rows: Vec<token_monitor_lite::ui::LimitCredentialProviderRow>,
+) -> ModelRc<LimitProviderRowData> {
+    ModelRc::new(VecModel::from(
+        rows.into_iter()
+            .map(|row| LimitProviderRowData {
+                id: row.id.into(),
+                label: row.label.into(),
+                configured: row.configured,
+                selected: row.selected,
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn limit_credential_field_model(
+    rows: Vec<token_monitor_lite::ui::LimitCredentialFieldRow>,
+) -> ModelRc<LimitCredentialFieldData> {
+    ModelRc::new(VecModel::from(
+        rows.into_iter()
+            .map(|row| LimitCredentialFieldData {
+                logical_id: row.logical_id.into(),
+                label: row.label.into(),
+                placeholder: row.placeholder.into(),
+                secret: row.secret,
+                configured: row.configured,
+                value: row.draft_value.into(),
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn limit_setting_option_model(
+    rows: Vec<token_monitor_lite::ui::LimitSettingOptionRow>,
+) -> ModelRc<LimitSettingOptionData> {
+    ModelRc::new(VecModel::from(
+        rows.into_iter()
+            .map(|row| LimitSettingOptionData {
+                key: row.key.into(),
+                label: row.label.into(),
+                value: row.value.into(),
+                selected: row.selected,
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn home_module_model(rows: Vec<HomeModuleRow>) -> ModelRc<HomeModuleRowData> {
+    ModelRc::new(VecModel::from(
+        rows.into_iter()
+            .map(|row| HomeModuleRowData {
+                id: row.id.into(),
+                label: row.label.into(),
+                visible: row.visible,
+                position: i32::try_from(row.position).unwrap_or(0),
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn color_model(rows: Vec<ColorRow>) -> ModelRc<ColorRowData> {
+    ModelRc::new(VecModel::from(
+        rows.into_iter()
+            .map(|row| ColorRowData {
+                key: row.key.into(),
+                label: row.label.into(),
+                value: row.value.into(),
+                overridden: row.overridden,
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn alias_model(rows: Vec<AliasRow>) -> ModelRc<AliasRowData> {
+    ModelRc::new(VecModel::from(
+        rows.into_iter()
+            .map(|row| AliasRowData {
+                alias: row.alias.into(),
+                canonical: row.canonical.into(),
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn custom_price_model(rows: Vec<CustomPriceRow>) -> ModelRc<CustomPriceRowData> {
+    ModelRc::new(VecModel::from(
+        rows.into_iter()
+            .map(|row| CustomPriceRowData {
+                model: row.model.into(),
+                input: row.input.into(),
+                output: row.output.into(),
+                cache_read: row.cache_read.into(),
+                cache_write: row.cache_write.into(),
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn subscription_model(rows: Vec<SubscriptionRow>) -> ModelRc<SubscriptionRowData> {
+    ModelRc::new(VecModel::from(
+        rows.into_iter()
+            .map(|row| SubscriptionRowData {
+                id: row.id.into(),
+                provider: row.provider.into(),
+                kind: row.kind.into(),
+                plan: row.plan.into(),
+                amount: row.amount.into(),
+                cadence: row.cadence.into(),
+                renews: row.renews.into(),
             })
             .collect::<Vec<_>>(),
     ))
@@ -1060,6 +1865,7 @@ fn quota_model(rows: Vec<token_monitor_lite::ui::QuotaRow>) -> ModelRc<QuotaRowD
                             used_percent: window.used_percent,
                             amount: window.amount.into(),
                             reset: window.reset.into(),
+                            show_meter: window.show_meter,
                         })
                         .collect::<Vec<_>>(),
                 )),

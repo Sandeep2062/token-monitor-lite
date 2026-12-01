@@ -685,6 +685,7 @@ pub enum InputAdapterStatus {
     MimoSqlite,
     ZcodeJsonl,
     ZcodeSqlite,
+    QoderJsonl,
     QodercnJsonl,
     QodercnSqlite,
     DshJsonl,
@@ -847,6 +848,7 @@ pub enum SourceInput {
     Freebuff(Box<DocumentInput>),
     Trae(Box<DocumentInput>),
     RooCode(Box<DocumentInput>),
+    QoderJsonl(OrdinaryJsonlInput),
     QodercnJsonl(OrdinaryJsonlInput),
     PromaJsonl(OrdinaryJsonlInput),
     Gemini(GeminiInput),
@@ -940,6 +942,10 @@ impl SourceInput {
                 cursor: JsonlCursor::default(),
             }),
             SourceFormat::DshJsonl => Self::Dsh(DshInput::new(path)),
+            SourceFormat::QoderJsonl => Self::QoderJsonl(OrdinaryJsonlInput {
+                path,
+                cursor: JsonlCursor::default(),
+            }),
             SourceFormat::QodercnJsonl => Self::QodercnJsonl(OrdinaryJsonlInput {
                 path,
                 cursor: JsonlCursor::default(),
@@ -1192,6 +1198,7 @@ impl SourceInput {
             Self::CommandCode(_) => InputAdapterStatus::CommandCodeJsonl,
             Self::Grok(_) => InputAdapterStatus::GrokJsonl,
             Self::ZcodeJsonl(_) => InputAdapterStatus::ZcodeJsonl,
+            Self::QoderJsonl(_) => InputAdapterStatus::QoderJsonl,
             Self::QodercnJsonl(_) => InputAdapterStatus::QodercnJsonl,
             Self::Dsh(_) => InputAdapterStatus::DshJsonl,
             Self::Gemini(_) => InputAdapterStatus::GeminiTranscript,
@@ -1244,6 +1251,7 @@ impl SourceInput {
             Self::CommandCode(input) => input.cursor.reset(),
             Self::Grok(input) => input.cursor.reset(),
             Self::ZcodeJsonl(input) => input.cursor.reset(),
+            Self::QoderJsonl(input) => input.cursor.reset(),
             Self::QodercnJsonl(input) => input.cursor.reset(),
             Self::Dsh(input) => input.reset(),
             Self::PromaJsonl(input) => input.cursor.reset(),
@@ -1297,6 +1305,7 @@ impl SourceInput {
             Self::CommandCode(input) => input.cursor.is_current(&input.path),
             Self::Grok(input) => input.cursor.is_current(&input.path),
             Self::ZcodeJsonl(input) => input.cursor.is_current(&input.path),
+            Self::QoderJsonl(input) => input.cursor.is_current(&input.path),
             Self::QodercnJsonl(input) => input.cursor.is_current(&input.path),
             Self::Dsh(input) => input.is_current(),
             Self::PromaJsonl(input) => input.cursor.is_current(&input.path),
@@ -1376,6 +1385,7 @@ impl SourceInput {
             | Self::CommandCode(_)
             | Self::Grok(_)
             | Self::ZcodeJsonl(_)
+            | Self::QoderJsonl(_)
             | Self::QodercnJsonl(_)
             | Self::Dsh(_)
             | Self::PromaJsonl(_)
@@ -1413,6 +1423,7 @@ impl SourceInput {
             Self::CommandCode(input) => Some(&input.path),
             Self::Grok(input) => Some(&input.path),
             Self::ZcodeJsonl(input) => Some(&input.path),
+            Self::QoderJsonl(input) => Some(&input.path),
             Self::QodercnJsonl(input) => Some(&input.path),
             Self::Dsh(input) => Some(&input.path),
             Self::PromaJsonl(input) => Some(&input.path),
@@ -1497,6 +1508,18 @@ impl SourceInput {
             Self::Freebuff(input) => input.read_batch(),
             Self::Trae(input) => input.read_batch(),
             Self::PrimeAgent(input) => {
+                let batch = input.cursor.read_batch(&input.path)?;
+                Ok(InputBatch {
+                    records: batch.records,
+                    physical_bytes_read: batch.bytes_read,
+                    decoded_bytes_read: batch.bytes_read,
+                    reset: batch.reset,
+                    incomplete_tail: batch.incomplete_tail,
+                    truncated_head: false,
+                    more_available: batch.more_available,
+                })
+            }
+            Self::QoderJsonl(input) => {
                 let batch = input.cursor.read_batch(&input.path)?;
                 Ok(InputBatch {
                     records: batch.records,
@@ -1766,7 +1789,7 @@ impl DocumentCursor {
         if !metadata.is_file() {
             return Err(invalid("Gemini source is not a file"));
         }
-        let stamp = SourceStamp::new(path, &metadata);
+        let stamp = SourceStamp::with_content(path, &metadata, &mut file);
         if self.stamp.as_ref() == Some(&stamp) {
             return Ok(InputBatch {
                 records: Vec::new(),
@@ -1882,7 +1905,7 @@ impl CompressedJsonlInput {
 
 impl CompressedState {
     fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::new(
@@ -1893,7 +1916,10 @@ impl CompressedState {
         if metadata.len() > MAX_COMPRESSED_BYTES {
             return Err(invalid("compressed source exceeds 256 MiB limit"));
         }
-        let stamp = SourceStamp::new(path, &metadata);
+        // Content-sampled to match `current_stamp`, which is what `is_current`
+        // compares against. A bare metadata stamp here would never compare equal,
+        // and every compressed source would look permanently replaced.
+        let stamp = SourceStamp::with_content(path, &metadata, &mut file);
         let reader = BoundedReader {
             inner: file,
             bytes: 0,
@@ -2049,9 +2075,12 @@ fn read_magic(reader: &mut impl Read) -> io::Result<Option<[u8; 4]>> {
 }
 
 fn current_stamp(path: &Path) -> io::Result<SourceStamp> {
-    let file = File::open(path)?;
+    let mut file = File::open(path)?;
     let metadata = file.metadata()?;
-    Ok(SourceStamp::new(path, &metadata))
+    // Content-sampled, for the same reason as the JSONL cursor: on Windows an
+    // equal-length rewrite can leave every timestamp untouched, so metadata
+    // alone would call a replaced document unchanged.
+    Ok(SourceStamp::with_content(path, &metadata, &mut file))
 }
 
 pub(crate) fn is_compressed_source_path(path: &Path) -> bool {
@@ -4030,6 +4059,7 @@ fn read_qodercn(path: &Path) -> Result<Arc<[ResponseUsage]>, SqliteSourceError> 
                     prompt,
                     cached,
                     output,
+                    reasoning: 0,
                     model: model.as_deref(),
                     workspace: project.as_deref(),
                     created_at_ms: created_at.unwrap_or(0),

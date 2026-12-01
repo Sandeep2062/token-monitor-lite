@@ -51,6 +51,16 @@ impl CredentialMaterial {
     fn into_secret(self) -> Result<SecretBytes, CredentialError> {
         Ok(self.0)
     }
+
+    /// Run `f` with a borrow of the secret bytes, for validation only.
+    ///
+    /// The borrow ends inside the call: a caller cannot retain, copy into a
+    /// struct, or format the bytes after it returns. This is a crate-internal
+    /// seam for cleaning a value the caller just supplied, never a way to read a
+    /// stored credential.
+    pub(crate) fn with_secret_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        f(&self.0.0)
+    }
 }
 
 impl fmt::Debug for CredentialMaterial {
@@ -181,6 +191,7 @@ struct TestCredentialStoreState {
     values: std::collections::BTreeMap<String, Vec<u8>>,
     unavailable: bool,
     fail_next_get: bool,
+    reads: usize,
 }
 
 #[cfg(test)]
@@ -195,6 +206,12 @@ impl TestCredentialStore {
         if let Ok(mut state) = self.inner.lock() {
             state.fail_next_get = true;
         }
+    }
+
+    /// How many reads the backend has served, so a test can prove that a
+    /// refused probe read no credential at all.
+    pub(crate) fn reads(&self) -> usize {
+        self.inner.lock().map(|state| state.reads).unwrap_or(0)
     }
 }
 
@@ -214,6 +231,7 @@ impl CredentialBackend for TestCredentialBackend {
 
     fn get(&mut self, username: &str) -> Result<Vec<u8>, BackendError> {
         let mut state = self.0.inner.lock().map_err(|_| BackendError::Failed)?;
+        state.reads += 1;
         if state.unavailable || state.fail_next_get {
             state.fail_next_get = false;
             return Err(BackendError::Unavailable);
@@ -679,6 +697,11 @@ const FIXED_SPECS: &[FixedSpec] = &[
         second: "apiKey",
     },
     FixedSpec {
+        setting: "deepseekWebToken",
+        first: "deepseek",
+        second: "webToken",
+    },
+    FixedSpec {
         setting: "devinBearerToken",
         first: "devin",
         second: "bearerToken",
@@ -754,6 +777,11 @@ const FIXED_SPECS: &[FixedSpec] = &[
         second: "cookie",
     },
     FixedSpec {
+        setting: "openrouterApiKey",
+        first: "openrouter",
+        second: "apiKey",
+    },
+    FixedSpec {
         setting: "openrouterProfiles",
         first: "openrouter",
         second: "profiles",
@@ -807,6 +835,11 @@ const FIXED_SPECS: &[FixedSpec] = &[
         setting: "volcengineAgentSecretAccessKey",
         first: "volcengine",
         second: "agentSecretAccessKey",
+    },
+    FixedSpec {
+        setting: "volcengineApiKey",
+        first: "volcengine",
+        second: "apiKey",
     },
     FixedSpec {
         setting: "volcengineSecretAccessKey",

@@ -33,6 +33,15 @@ pub enum LimitStatus {
     Unavailable,
     /// The attempt failed for another reason.
     Error,
+    /// The lane exists but cannot run in this build: it needs something this
+    /// application deliberately does not do (a browser sign-in, a CLI probe, a
+    /// local RPC socket). Distinct from a failure, because nothing a user can
+    /// type will change it.
+    Unsupported,
+    /// The lane works but nothing has confirmed it against a real account. The
+    /// reference marks these lanes undocumented; this status says so instead of
+    /// presenting a reading as though it were corroborated.
+    Unverified,
     /// The provider answered with usable quota.
     Ok,
 }
@@ -48,6 +57,8 @@ impl LimitStatus {
             Self::Timeout => "timeout",
             Self::Unavailable => "unavailable",
             Self::Error => "error",
+            Self::Unsupported => "unsupported",
+            Self::Unverified => "unverified",
             Self::Ok => "ok",
         }
     }
@@ -62,6 +73,8 @@ impl LimitStatus {
             "timeout" => Self::Timeout,
             "unavailable" => Self::Unavailable,
             "error" => Self::Error,
+            "unsupported" => Self::Unsupported,
+            "unverified" => Self::Unverified,
             "ok" => Self::Ok,
             _ => return None,
         })
@@ -97,8 +110,21 @@ impl LimitStatus {
         self == Self::Ok
     }
 
+    /// Whether a row carries quota a reader may draw.
+    ///
+    /// `unverified` is a real reading from a lane nobody has corroborated
+    /// against a live account; it is shown, with its caveat, rather than
+    /// discarded. `ok` is a confirmed reading. Everything else carries none.
+    pub fn carries_quota(self) -> bool {
+        matches!(self, Self::Ok | Self::Unverified)
+    }
+
     /// Whether the account needs a person: sign in, re-authenticate, or open the
     /// provider's console.
+    ///
+    /// `unsupported` is deliberately absent: it asks for nothing a person can
+    /// type, so putting it behind the same "attention" badge as a rejected
+    /// credential would send someone looking for a credential that cannot help.
     pub fn needs_attention(self) -> bool {
         matches!(self, Self::NotConfigured | Self::Unauthorized)
     }
@@ -125,12 +151,47 @@ mod tests {
             LimitStatus::Timeout,
             LimitStatus::Unavailable,
             LimitStatus::Error,
+            LimitStatus::Unsupported,
+            LimitStatus::Unverified,
             LimitStatus::Ok,
         ] {
             assert_eq!(LimitStatus::parse(status.as_str()), Some(status));
         }
         assert_eq!(LimitStatus::parse("throttled"), None);
         assert_eq!(LimitStatus::parse(""), None);
+    }
+
+    #[test]
+    fn unverified_carries_quota_but_unsupported_does_not() {
+        assert!(LimitStatus::Unverified.carries_quota());
+        assert!(LimitStatus::Ok.carries_quota());
+        for status in [
+            LimitStatus::Unsupported,
+            LimitStatus::NotConfigured,
+            LimitStatus::Unauthorized,
+            LimitStatus::Unavailable,
+            LimitStatus::Timeout,
+            LimitStatus::Error,
+            LimitStatus::Disabled,
+            LimitStatus::RateLimited,
+            LimitStatus::SourceRateLimited,
+        ] {
+            assert!(!status.carries_quota(), "{status}");
+        }
+    }
+
+    #[test]
+    fn unsupported_and_unverified_ask_nothing_of_the_user() {
+        // A lane that cannot run, and a lane nobody has confirmed, are both
+        // things a person cannot fix by typing, so neither raises the sign-in
+        // badge.
+        assert!(!LimitStatus::Unsupported.needs_attention());
+        assert!(!LimitStatus::Unverified.needs_attention());
+        // An unsupported lane has no last-good value to keep and must not be
+        // retried like a transient outage.
+        assert!(!LimitStatus::Unsupported.is_transient());
+        assert!(!LimitStatus::Unsupported.is_retryable());
+        assert!(!LimitStatus::Unverified.is_transient());
     }
 
     #[test]

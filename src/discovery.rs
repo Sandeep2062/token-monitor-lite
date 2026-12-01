@@ -8,9 +8,8 @@ use crate::source_inputs::{
     AntigravitySqliteAdapter, BbAdapter, CatpawAdapter, CherrystudioAdapter,
     CodexLocalUsageAdapter, DevinAdapter, GooseAdapter, HermesAdapter, KiloAdapter,
     KiroSqliteAdapter, MAX_DECODED_BYTES, MimoAdapter, OpenClawAdapter, OpenCodeAdapter,
-    QodercnAdapter, SessionArchiveAdapter, SourceInput, SqliteSourceError, UnslothAdapter,
-    WorkBuddySqliteAdapter, ZcodeAdapter, ZedAdapter, has_zstd_suffix, is_compressed_source_path,
-    is_opencode_db_filename,
+    SessionArchiveAdapter, SourceInput, SqliteSourceError, UnslothAdapter, WorkBuddySqliteAdapter,
+    ZcodeAdapter, ZedAdapter, has_zstd_suffix, is_compressed_source_path, is_opencode_db_filename,
 };
 use crate::sources::{SourceFormat, SourceId, SourceProgress, SourceReader};
 use serde_json::Value;
@@ -90,6 +89,9 @@ impl HostPaths {
             "CLINE_SESSION_DATA_DIR",
             "GEMINI_CLI_HOME",
             "GOOSE_PATH_ROOT",
+            "QODERCN_CONFIG_DIR",
+            "QODER_CONFIG_DIR",
+            "TOKEN_MONITOR_QODER_CN_PROJECTS_PATH",
             "TOKSCALE_CONFIG_DIR",
         ]
         .into_iter()
@@ -317,6 +319,12 @@ pub enum DiscoveryNotice {
         ordinal: usize,
     },
     SourceIdentityCollision,
+    /// Two Copilot lanes describe the same calls and cannot be joined, so the
+    /// redundant lane was skipped rather than double counted.
+    CopilotLaneSkipped {
+        lane: &'static str,
+        kept: &'static str,
+    },
     SourceLimitReached,
     SourceScanLimitReached,
     SourceUnsupportedCompression {
@@ -357,6 +365,59 @@ impl From<io::Error> for DiscoveryError {
     fn from(error: io::Error) -> Self {
         Self::Io(error.kind())
     }
+}
+
+/// Per-client store availability, for the health panel's detected/missing
+/// distinction.
+///
+/// Derived from the same discovery pass rather than a second scan, so a client
+/// cannot be reported "detected" by one code path and "missing" by another.
+/// Includes **only** client ids and a state — never a path, a session id, or a
+/// directory name — so the value is safe to show, log, and ship in a report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientAvailability {
+    pub client: &'static str,
+    pub availability: ClientState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientState {
+    /// At least one source was admitted for this client.
+    Detected,
+    /// The client is tracked and parsed here, but no store exists on this machine.
+    /// This is the normal case for a tool the user has not installed.
+    Missing,
+}
+
+/// Compute per-client availability from the discovered sources.
+///
+/// `clients` is the set of clients this build can parse, from the catalog; a
+/// client absent from `sources` is `Missing`, not an error. Order is the caller's
+/// (catalog order), so the panel does not reshuffle between runs.
+pub fn client_availability(
+    clients: &[&'static str],
+    sources: &[DiscoveredSource],
+) -> Vec<ClientAvailability> {
+    let mut seen = BTreeSet::new();
+    for source in sources {
+        seen.insert(source.format.client());
+    }
+    let mut rows = Vec::with_capacity(clients.len());
+    let mut emitted = BTreeSet::new();
+    for client in clients {
+        if !emitted.insert(*client) {
+            continue;
+        }
+        rows.push(ClientAvailability {
+            client,
+            availability: if seen.contains(client) {
+                ClientState::Detected
+            } else {
+                ClientState::Missing
+            },
+        });
+    }
+    rows
 }
 
 pub fn discover(inputs: &HostPaths) -> Result<DiscoveryReport, DiscoveryError> {
@@ -2792,12 +2853,91 @@ fn discover_sources_with_id(
             }
             continue;
         }
+        if client == "qoder" {
+            // International Qoder. Deliberately separate from `qodercn`: a
+            // different root, a different env override (`QODER_CONFIG_DIR`), and
+            // enabling one never scans the other. Transcripts live under
+            // `<QODER_CONFIG_DIR>/projects`, falling back to `~/.qoder/projects`.
+            let root = inputs
+                .env_paths
+                .get("QODER_CONFIG_DIR")
+                .cloned()
+                .unwrap_or_else(|| inputs.home.join(".qoder"));
+            let projects = join_many(inputs.platform, &root, &["projects"]);
+            let mut candidates = Vec::new();
+            let mut inspected = 0;
+            let mut overflow = false;
+            collect_source_candidates(
+                &projects,
+                0,
+                &mut inspected,
+                &mut candidates,
+                &mut overflow,
+            )?;
+            candidates.retain(|path| {
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+            });
+            candidates.sort();
+            for (ordinal, path) in candidates.into_iter().enumerate() {
+                let ordinal = ordinal + 1;
+                if sources.len() >= MAX_SOURCES {
+                    notices.push(DiscoveryNotice::SourceLimitReached);
+                    break;
+                }
+                let session = match validate_source(
+                    &path,
+                    SourceFormat::QoderJsonl,
+                    fs::symlink_metadata(&path)
+                        .map(|meta| meta.len())
+                        .unwrap_or(0),
+                ) {
+                    Ok(session) => session,
+                    Err(()) => {
+                        notices.push(DiscoveryNotice::SourceInvalid {
+                            client: "qoder",
+                            ordinal,
+                        });
+                        continue;
+                    }
+                };
+                let source_id = source_id_for(SourceFormat::QoderJsonl, &path);
+                if !admitted_ids.insert(source_id) {
+                    notices.push(DiscoveryNotice::SourceIdentityCollision);
+                    continue;
+                }
+                sources.push(DiscoveredSource {
+                    source_id,
+                    format: SourceFormat::QoderJsonl,
+                    session,
+                    path,
+                });
+            }
+            if overflow {
+                notices.push(DiscoveryNotice::SourceScanLimitReached);
+            }
+            continue;
+        }
         if client == "qodercn" {
-            // Qoder CN keeps two stores: legacy SQLite at
-            // `<data>/SharedClientCache/cache/db/local.db`, and the
-            // Claude-compatible transcripts that 2026-09+ builds write under
-            // `~/.qoder-cn/projects`. Both are scanned; each file is a source.
-            let projects = join_many(inputs.platform, &inputs.home, &[".qoder-cn", "projects"]);
+            // Qoder CN transcripts that 2026-09+ builds write under
+            // `<projects>`. 0.95.0 retired legacy SQLite scanning, so the
+            // `SharedClientCache/cache/db/local.db` store is not discovered.
+            // Resolution order is `TOKEN_MONITOR_QODER_CN_PROJECTS_PATH`, then
+            // `QODERCN_CONFIG_DIR/projects`, then `~/.qoder-cn/projects`.
+            let projects = inputs
+                .env_paths
+                .get("TOKEN_MONITOR_QODER_CN_PROJECTS_PATH")
+                .cloned()
+                .or_else(|| {
+                    inputs
+                        .env_paths
+                        .get("QODERCN_CONFIG_DIR")
+                        .map(|root| join_many(inputs.platform, root, &["projects"]))
+                })
+                .unwrap_or_else(|| {
+                    join_many(inputs.platform, &inputs.home, &[".qoder-cn", "projects"])
+                });
             let mut jsonl = Vec::new();
             let mut inspected = 0;
             let mut overflow = false;
@@ -2841,68 +2981,6 @@ fn discover_sources_with_id(
                     session,
                     path,
                 });
-            }
-            let database = {
-                // The legacy store lives under the platform app-support root,
-                // inside a `QoderCN` directory: the reference resolves macOS to
-                // `Application Support`, Windows to the roaming app-data
-                // directory, and every other host to `XDG_CONFIG_HOME` (falling
-                // back to `<home>/.config`).
-                let support = match inputs.platform {
-                    HostPlatform::MacOs => join_many(
-                        inputs.platform,
-                        &inputs.home,
-                        &["Library", "Application Support"],
-                    ),
-                    HostPlatform::Windows => {
-                        join_many(inputs.platform, &inputs.home, &["AppData", "Roaming"])
-                    }
-                    _ => match inputs.xdg_config_home.as_deref() {
-                        Some(root) if !root.as_os_str().is_empty() => {
-                            checked_root(inputs.platform, root, false)?
-                        }
-                        _ => join_many(inputs.platform, &inputs.home, &[".config"]),
-                    },
-                };
-                join_many(
-                    inputs.platform,
-                    &support,
-                    &["QoderCN", "SharedClientCache", "cache", "db", "local.db"],
-                )
-            };
-            let metadata = match fs::symlink_metadata(&database) {
-                Ok(metadata) => Some(metadata),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
-            if let Some(metadata) = metadata {
-                if !metadata.file_type().is_file() {
-                    notices.push(DiscoveryNotice::SourceNotRegular {
-                        client: "qodercn",
-                        ordinal: 1,
-                    });
-                } else if sources.len() >= MAX_SOURCES {
-                    notices.push(DiscoveryNotice::SourceLimitReached);
-                } else if metadata.len() > MAX_SOURCE_FILE_BYTES
-                    || QodercnAdapter::new(&database).read().is_err()
-                {
-                    notices.push(DiscoveryNotice::SourceInvalid {
-                        client: "qodercn",
-                        ordinal: 1,
-                    });
-                } else {
-                    let source_id = source_id_for(SourceFormat::QodercnSqlite, &database);
-                    if admitted_ids.insert(source_id) {
-                        sources.push(DiscoveredSource {
-                            source_id,
-                            format: SourceFormat::QodercnSqlite,
-                            session: "local".to_owned(),
-                            path: database,
-                        });
-                    } else {
-                        notices.push(DiscoveryNotice::SourceIdentityCollision);
-                    }
-                }
             }
             continue;
         }
@@ -4149,6 +4227,22 @@ fn discover_sources_with_id(
             continue;
         }
         if client == "copilot" {
+            // The CLI's own session log and the OTel exporter describe the same
+            // calls with no shared identifier — one keys on `accounting.usageId`,
+            // the other on `gen_ai.response.id` — so reading both double counts.
+            // The session-state log is preferred: it carries the authoritative
+            // counters, while OTel is opt-in telemetry that may be sampled or
+            // partial. Skipping a lane is visible in `notices`, not silent.
+            if sources
+                .iter()
+                .any(|source| source.format == SourceFormat::CopilotCliJsonl)
+            {
+                notices.push(DiscoveryNotice::CopilotLaneSkipped {
+                    lane: "copilot-jsonl",
+                    kept: "copilot-cli-jsonl",
+                });
+                continue;
+            }
             let root = join_many(inputs.platform, &inputs.home, &[".copilot", "otel"]);
             let mut candidates = Vec::new();
             let mut inspected = 0;
@@ -5060,8 +5154,10 @@ fn source_session(path: &Path, format: SourceFormat) -> Result<String, ()> {
                 SourceFormat::FxUsageJson => None,
                 // Vibe names its session inside the metadata document.
                 SourceFormat::VibeJson => None,
-                // Qoder CN names its session inside the record; the caller
-                // derives one from the <slug>/<session>.jsonl path when absent.
+                // Both Qoder lanes name their session inside the record, and the
+                // caller derives one from the `<slug>/<session>.jsonl` path when
+                // it is absent. Neither is resolved here.
+                SourceFormat::QoderJsonl => None,
                 SourceFormat::QodercnJsonl => None,
                 SourceFormat::QodercnSqlite => None,
                 // Jcode names its session inside the snapshot.
@@ -5290,6 +5386,7 @@ fn source_session(path: &Path, format: SourceFormat) -> Result<String, ()> {
             | SourceFormat::ZcodeJsonl
             | SourceFormat::KiroJson
             | SourceFormat::PromaJsonl
+            | SourceFormat::QoderJsonl
             | SourceFormat::QodercnJsonl
     ) {
         return path

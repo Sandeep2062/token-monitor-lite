@@ -95,6 +95,11 @@ impl SourceHealthStatus {
 pub struct SourceHealth {
     pub source_id: SourceId,
     pub format: SourceFormat,
+    /// The client this source belongs to, so health can be grouped by client
+    /// without exposing the client's path.
+    pub client: &'static str,
+    /// Whether the client's store was found here.
+    pub availability: Availability,
     pub status: SourceHealthStatus,
     pub source_generation: Option<u64>,
     /// Records the last published generation skipped because the reader could
@@ -112,7 +117,62 @@ pub struct SourceHealth {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WatchStatus {
     Available,
+    /// Polling, which is live but not event-driven.
+    Polling,
+    /// Polling that keeps failing, so updates are no longer arriving reliably.
+    Degraded,
     Unavailable,
+}
+
+/// Whether a source's storage was found, for the detected/missing/unavailable
+/// distinction.
+///
+/// This is a separate axis from [`SourceHealthStatus`], which reports what happened
+/// to a source that *was* found. A client can be **Detected** and **Healthy**, or
+/// **Missing** (no store for it on this machine, which is normal) with no read
+/// status at all. Collapsing the two would make "I have never installed this tool"
+/// indistinguishable from "this tool's files are unreadable", which is the exact
+/// confusion the health panel exists to prevent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Availability {
+    /// The client's store exists and at least one source was configured from it.
+    Detected,
+    /// The client is tracked but no store for it exists here. Normal, not an error.
+    #[default]
+    Missing,
+    /// The store exists but could not be read, so whether it holds usage is unknown.
+    /// The reason is a fixed code, never a path.
+    Unavailable(&'static str),
+    /// The platform cannot have this client at all (e.g. WSL off Windows).
+    NotApplicable,
+}
+
+impl Availability {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Detected => "detected",
+            Self::Missing => "missing",
+            Self::Unavailable(_) => "unavailable",
+            Self::NotApplicable => "not-applicable",
+        }
+    }
+
+    /// Whether this is something the user should act on.
+    ///
+    /// Missing is *not* actionable: a machine that never installed Cursor is the
+    /// normal case. Unavailable is: the store is there and cannot be read.
+    pub fn needs_attention(self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Detected => "Store found",
+            Self::Missing => "No store for this client on this machine",
+            Self::Unavailable(reason) => reason,
+            Self::NotApplicable => "Not available on this platform",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,7 +197,27 @@ pub struct MonitorSnapshot {
     pub canonical: Arc<CanonicalSnapshot>,
     pub source_health: Arc<[SourceHealth]>,
     pub watch_status: WatchStatus,
+    /// The watch decision behind `watch_status`: mode, why it left native mode, and
+    /// how many times it has, so a machine that keeps losing descriptors is visible.
+    pub watch_policy: crate::watch::WatchPolicy,
     pub metrics: RuntimeMetrics,
+}
+
+impl MonitorSnapshot {
+    /// One sentence describing the watch mode, for a health row. No paths.
+    pub fn watch_mode_note(&self) -> Option<String> {
+        match self.watch_policy.mode {
+            crate::watch::WatchMode::Native => None,
+            crate::watch::WatchMode::Polling => Some(format!(
+                "polling every {}s",
+                self.watch_policy.poll_interval().as_secs()
+            )),
+            crate::watch::WatchMode::Disabled => self
+                .watch_policy
+                .disabled_reason
+                .map(|reason| reason.description()),
+        }
+    }
 }
 
 /// Narrow persistence boundary owned by the monitor worker. Implementations
@@ -239,6 +319,18 @@ impl Monitor {
     where
         F: Fn(Arc<MonitorSnapshot>) + Send + 'static,
     {
+        Self::start_with_persistence_mode(settings, store, publish, false)
+    }
+
+    fn start_with_persistence_mode<F>(
+        settings: MonitorSettings,
+        store: Arc<dyn RuntimePersistence>,
+        publish: F,
+        start_polling: bool,
+    ) -> Result<Self>
+    where
+        F: Fn(Arc<MonitorSnapshot>) + Send + 'static,
+    {
         validate_settings(&settings)?;
         let persisted = store
             .runtime_snapshot()
@@ -252,45 +344,70 @@ impl Monitor {
             watch_failed: AtomicBool::new(false),
             latest_settings: Mutex::new(settings.clone()),
         });
-        let callback_signals = signals.clone();
-        let watcher =
-            match notify::recommended_watcher(move |result: notify::Result<Event>| match result {
-                Ok(event) => {
-                    if !event.kind.is_access() && event_matches_sources(&event, &callback_signals) {
-                        callback_signals.signal();
+        // One handler for every native watcher instance. The `degraded` flag says
+        // this instance was built after a descriptor failure, in which case an
+        // error means the fallback must be reconsidered rather than retried.
+        let make_handler = {
+            let signals = signals.clone();
+            move || {
+                let signals = signals.clone();
+                move |result: notify::Result<Event>| match result {
+                    Ok(event) => {
+                        if !event.kind.is_access() && event_matches_sources(&event, &signals) {
+                            signals.signal();
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(pressure) = crate::watch::descriptor_pressure(&error.kind) {
+                            // Descriptor pressure is the one failure that changes
+                            // the mode; everything else is a source problem and is
+                            // reported on that source's health row instead.
+                            tracing::warn!(
+                                code = pressure.code(),
+                                "watch descriptors exhausted; switching to polling"
+                            );
+                            signals.watch_failed.store(false, Ordering::Release);
+                        } else {
+                            tracing::warn!(
+                                "native source watch failed; manual refresh remains available"
+                            );
+                            signals.watch_failed.store(true, Ordering::Release);
+                        }
+                        signals.signal();
                     }
                 }
-                Err(_) => {
-                    tracing::warn!("native source watch failed; manual refresh remains available");
-                    callback_signals.watch_failed.store(true, Ordering::Release);
-                    callback_signals.signal();
-                }
-            }) {
-                Ok(watcher) => Some(watcher),
-                Err(_) => {
-                    tracing::warn!(
-                        "native source watcher unavailable; manual refresh remains available"
-                    );
-                    signals.watch_failed.store(true, Ordering::Release);
-                    None
-                }
-            };
-        let mut watch_control = WatchControl::new(watcher);
-        watch_control.configure(&settings);
+            }
+        };
+        let native_factory = {
+            let make_handler = make_handler.clone();
+            move || notify::recommended_watcher(make_handler()).ok()
+        };
+        let native = native_factory();
+        let polling_allowed = crate::watch::polling_setting();
+        let mut watch_control = WatchControl::new(native, polling_allowed);
+        if start_polling {
+            watch_control.degrade(settings.sources.len());
+        }
+        let watchers = Watchers {
+            native: Box::new(native_factory),
+        };
+        watch_control.configure(&settings, &watchers);
+        watch_control.fall_back_if_unavailable(settings.sources.len());
 
         let worker_signals = signals.clone();
         let worker = thread::Builder::new()
             .name("token-monitor-worker".to_owned())
             .spawn(move || {
-                worker_loop(
+                worker_loop(WorkerInputs {
                     receiver,
-                    worker_signals,
+                    signals: worker_signals,
                     watch_control,
+                    watchers,
                     settings,
                     store,
                     persisted,
                     publish,
-                );
+                });
             })
             .context("failed to start monitor worker")?;
         signals.signal();
@@ -298,6 +415,23 @@ impl Monitor {
             signals,
             worker: Some(worker),
         })
+    }
+
+    /// Start in polling mode without waiting for real descriptor exhaustion.
+    ///
+    /// Exposed because the fallback is otherwise untestable: exhausting a real
+    /// inotify table would make the suite slow and machine-dependent. This is the
+    /// same code path `degrade` takes, entered directly.
+    #[doc(hidden)]
+    pub fn start_polling<F>(
+        settings: MonitorSettings,
+        store: StoreHandle,
+        publish: F,
+    ) -> Result<Self>
+    where
+        F: Fn(Arc<MonitorSnapshot>) + Send + 'static,
+    {
+        Self::start_with_persistence_mode(settings, Arc::new(store), publish, true)
     }
 
     /// Nonblocking and coalescing. `false` means shutdown has already begun.
@@ -428,55 +562,186 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Creates a watcher for one mode, or explains why it cannot.
+///
+/// Passed into the worker so it can rebuild after a descriptor failure. The
+/// callback closure lives inside each factory, so the worker never needs the
+/// signal arc itself to construct a watcher.
+struct Watchers {
+    native: Box<dyn Fn() -> Option<RecommendedWatcher> + Send>,
+}
+
+/// The live watcher handle, kept so its descriptors are released on drop.
+///
+/// The variant is the *mode*, so a watcher cannot outlive the mode that created it.
+enum LiveWatcher {
+    Native(RecommendedWatcher),
+    /// Nothing holds descriptors. Polling is driven by the worker's own tick, so no
+    /// `PollWatcher` object is kept — that would start a second thread doing the
+    /// same job.
+    None,
+}
+
+/// Watch state owned by the worker.
+///
+/// Decides **which mode** is live and **which roots** are watched; the watchers
+/// themselves come from [`Watchers`], which `Monitor::start` builds around the
+/// event callback.
 struct WatchControl {
-    watcher: Option<RecommendedWatcher>,
+    watcher: LiveWatcher,
     roots: BTreeSet<PathBuf>,
-    available: bool,
+    policy: crate::watch::WatchPolicy,
+    polling_allowed: bool,
+    /// Configured roots that could not be watched (missing, or unreadable).
+    /// A source under one of these is not live, even though the mode is native.
+    unwatched: bool,
 }
 
 impl WatchControl {
-    fn new(watcher: Option<RecommendedWatcher>) -> Self {
-        let available = watcher.is_some();
+    fn new(native: Option<RecommendedWatcher>, polling_allowed: bool) -> Self {
+        let policy = crate::watch::initial(native.is_some(), 0, polling_allowed);
         Self {
-            watcher,
+            watcher: match native {
+                Some(watcher) => LiveWatcher::Native(watcher),
+                None => LiveWatcher::None,
+            },
             roots: BTreeSet::new(),
-            available,
+            policy,
+            polling_allowed,
+            unwatched: false,
         }
     }
 
-    fn configure(&mut self, settings: &MonitorSettings) {
-        let desired = watch_roots(settings);
-        let Some(watcher) = self.watcher.as_mut() else {
+    fn policy(&self) -> crate::watch::WatchPolicy {
+        self.policy
+    }
+
+    /// A source count changed, so the polling budget is re-evaluated.
+    fn refine_budget(&mut self, sources: usize) {
+        if self.policy.mode == crate::watch::WatchMode::Polling
+            && sources > crate::watch::MAX_POLLED_SOURCES
+        {
+            self.policy = self
+                .policy
+                .after_descriptor_pressure(sources, self.polling_allowed);
+            self.watcher = LiveWatcher::None;
             self.roots.clear();
-            self.available = desired.is_empty();
+        }
+    }
+
+    /// Record descriptor pressure: release the native watcher and fall back.
+    ///
+    /// The native watcher is dropped **before** polling begins, so the descriptors
+    /// that just ran out are returned rather than doubled.
+    fn degrade(&mut self, sources: usize) {
+        let next = self
+            .policy
+            .after_descriptor_pressure(sources, self.polling_allowed);
+        if next.mode == self.policy.mode {
+            return;
+        }
+        tracing::warn!(
+            mode = ?next.mode,
+            fallbacks = next.fallbacks,
+            code = next.disabled_reason.map_or("", crate::watch::DisabledReason::code),
+            "native watch lost; switching mode"
+        );
+        self.policy = next;
+        self.watcher = LiveWatcher::None;
+        self.roots.clear();
+    }
+
+    /// Apply the desired roots, rebuilding the watcher when the set changes.
+    ///
+    /// A changed root set **drops the watcher** rather than unwatching the removed
+    /// directories one by one. inotify spend is per directory, so a client that was
+    /// disabled would otherwise keep its watches alive for the life of the process —
+    /// the leak that starves a long-running monitor.
+    fn configure(&mut self, settings: &MonitorSettings, watchers: &Watchers) {
+        let desired = watch_roots(settings);
+        self.refine_budget(settings.sources.len());
+        if !matches!(self.policy.mode, crate::watch::WatchMode::Native) {
+            self.roots.clear();
+            return;
+        }
+        if desired == self.roots {
+            return;
+        }
+        // Root set changed: release every descriptor and rebuild, so a directory
+        // that is no longer wanted returns its watch immediately.
+        self.watcher = LiveWatcher::None;
+        self.roots.clear();
+        let Some(watcher) = (watchers.native)() else {
+            // The watcher itself could not be created. That is often descriptor
+            // pressure, but it can also be a transient resource problem, so the
+            // budget decides rather than a blanket fallback.
+            self.degrade(settings.sources.len());
             return;
         };
+        self.watcher = LiveWatcher::Native(watcher);
         let mut active = BTreeSet::new();
-        for root in &self.roots {
-            if desired.contains(root) || watcher.unwatch(root).is_err() {
-                active.insert(root.clone());
-            }
-        }
         for root in &desired {
-            if !active.contains(root) {
-                if watcher.watch(root, RecursiveMode::NonRecursive).is_ok() {
-                    active.insert(root.clone());
-                } else {
-                    tracing::warn!(
-                        "native source root unavailable; manual refresh remains available"
-                    );
+            if let LiveWatcher::Native(watcher) = &mut self.watcher {
+                match watcher.watch(root, RecursiveMode::NonRecursive) {
+                    Ok(()) => {
+                        active.insert(root.clone());
+                    }
+                    Err(error) => {
+                        // A root that does not exist, or that we may not read, is a
+                        // **source** problem: that source's health row reports it and
+                        // the mode stays native. Only descriptor pressure changes the
+                        // mode, or a missing directory would silently downgrade the
+                        // whole monitor to polling.
+                        if let Some(pressure) = crate::watch::descriptor_pressure(&error.kind) {
+                            tracing::warn!(
+                                code = pressure.code(),
+                                "watch descriptors exhausted while adding a root"
+                            );
+                            self.degrade(settings.sources.len());
+                            return;
+                        }
+                        tracing::warn!(
+                            "native source root unavailable; manual refresh remains available"
+                        );
+                    }
                 }
             }
         }
-        self.available = active == desired;
+        self.unwatched = active.len() != desired.len();
         self.roots = active;
     }
 
+    /// Switch to polling because nothing native could be established.
+    fn fall_back_if_unavailable(&mut self, sources: usize) {
+        if matches!(self.policy.mode, crate::watch::WatchMode::Native)
+            && matches!(self.watcher, LiveWatcher::None)
+        {
+            self.degrade(sources);
+        }
+    }
+
+    fn poll_succeeded(&mut self) {
+        self.policy = self.policy.poll_succeeded();
+    }
+
+    fn poll_failed(&mut self) {
+        self.policy = self.policy.poll_failed();
+    }
+
     fn status(&self, signals: &Signals) -> WatchStatus {
-        if self.available && !signals.watch_failed.load(Ordering::Acquire) {
-            WatchStatus::Available
-        } else {
-            WatchStatus::Unavailable
+        if signals.watch_failed.load(Ordering::Acquire) {
+            return WatchStatus::Unavailable;
+        }
+        match self.policy.mode {
+            // Native events are arriving for the roots that exist, but a configured
+            // root could not be watched, so live updates are not guaranteed for it.
+            // Reporting `Unavailable` (not `Polling`) is deliberate: nothing is
+            // polling, and claiming otherwise would misdescribe the mechanism.
+            crate::watch::WatchMode::Native if self.unwatched => WatchStatus::Unavailable,
+            crate::watch::WatchMode::Native => WatchStatus::Available,
+            crate::watch::WatchMode::Polling if self.policy.is_degraded() => WatchStatus::Degraded,
+            crate::watch::WatchMode::Polling => WatchStatus::Polling,
+            crate::watch::WatchMode::Disabled => WatchStatus::Unavailable,
         }
     }
 }
@@ -528,10 +793,30 @@ impl RuntimeSource {
         }
     }
 
+    /// Whether the store behind this source was found.
+    ///
+    /// A source only exists once discovery admitted it, so `Detected` is the
+    /// baseline; a read failure on a store that vanished becomes `Unavailable`,
+    /// while a permission problem is `Unavailable` too but with its own code. The
+    /// distinction is *why* nothing was read, not merely that nothing was.
+    fn availability(&self) -> Availability {
+        match self.status {
+            SourceHealthStatus::ReadFailed | SourceHealthStatus::SourceBusy => {
+                Availability::Unavailable("The client's store exists but could not be read")
+            }
+            SourceHealthStatus::Unsupported => {
+                Availability::Unavailable("The client's store is in an unsupported format")
+            }
+            _ => Availability::Detected,
+        }
+    }
+
     fn health(&self) -> SourceHealth {
         SourceHealth {
             source_id: self.spec.source_id,
             format: self.spec.format,
+            client: self.spec.format.client(),
+            availability: self.availability(),
             status: self.status,
             source_generation: self.ledger_generation,
             declined_records: self.reader.declined_records(),
@@ -554,6 +839,7 @@ struct WorkerState {
     settings_dirty: bool,
     publication_generation: u64,
     watch_status: WatchStatus,
+    watch_policy: crate::watch::WatchPolicy,
     coalesced: u64,
     publish: Publish,
     metrics: RuntimeMetrics,
@@ -613,6 +899,7 @@ impl WorkerState {
             settings_dirty,
             publication_generation: 0,
             watch_status: WatchStatus::Available,
+            watch_policy: crate::watch::WatchPolicy::default(),
             coalesced: 0,
             publish,
             metrics: RuntimeMetrics {
@@ -673,6 +960,7 @@ impl WorkerState {
                                 "source reconciliation failed; last-good totals retained"
                             );
                             let status = SourceHealthStatus::from_source_error(&error);
+                            outcome.health_failed = true;
                             if source.status != status {
                                 source.status = status;
                                 outcome.health_changed = true;
@@ -880,6 +1168,8 @@ impl WorkerState {
                     SourceHealth {
                         source_id: source.source_id,
                         format: source.format,
+                        client: source.format.client(),
+                        availability: Availability::Detected,
                         status: SourceHealthStatus::Retained,
                         source_generation: Some(source.generation),
                         declined_records: 0,
@@ -902,6 +1192,7 @@ impl WorkerState {
             canonical: self.ledger.last_good(),
             source_health: source_health.into_values().collect::<Vec<_>>().into(),
             watch_status: self.watch_status,
+            watch_policy: self.watch_policy,
             metrics: self.metrics,
         })
     }
@@ -913,6 +1204,8 @@ struct ReconcileOutcome {
     health_changed: bool,
     storage_delayed: bool,
     retry: bool,
+    /// Any source could not be read this pass, so a poll did not succeed.
+    health_failed: bool,
 }
 
 enum CommitCandidateError {
@@ -920,17 +1213,32 @@ enum CommitCandidateError {
     Persistence { retry: bool },
 }
 
-fn worker_loop<F>(
+/// Everything the worker needs, bundled so its signature stays readable.
+struct WorkerInputs<F> {
     receiver: Receiver<()>,
     signals: Arc<Signals>,
-    mut watch_control: WatchControl,
+    watch_control: WatchControl,
+    watchers: Watchers,
     settings: MonitorSettings,
     store: Arc<dyn RuntimePersistence>,
     persisted: Arc<PersistedRuntimeSnapshot>,
     publish: F,
-) where
+}
+
+fn worker_loop<F>(inputs: WorkerInputs<F>)
+where
     F: Fn(Arc<MonitorSnapshot>) + Send + 'static,
 {
+    let WorkerInputs {
+        receiver,
+        signals,
+        mut watch_control,
+        watchers,
+        settings,
+        store,
+        persisted,
+        publish,
+    } = inputs;
     let mut state = match WorkerState::new(settings, store, persisted, Box::new(publish)) {
         Ok(state) => state,
         Err(error) => {
@@ -938,12 +1246,15 @@ fn worker_loop<F>(
             return;
         }
     };
+    watch_control.configure(&state.settings, &watchers);
+    watch_control.fall_back_if_unavailable(state.settings.sources.len());
     state.watch_status = watch_control.status(&signals);
+    state.watch_policy = watch_control.policy();
     state.coalesced = signals.coalesced.load(Ordering::Relaxed);
     if state.runtime_initialized && !state.publish_snapshot() {
         tracing::error!("first persisted monitor publication cannot overflow");
     }
-    while wait_for_debounced_signal(&receiver, &signals) {
+    loop {
         let Some(latest) = signals.settings() else {
             tracing::error!("monitor settings state unavailable");
             break;
@@ -952,13 +1263,36 @@ fn worker_loop<F>(
         if settings_changed {
             state.apply_settings(latest.clone());
             signals.watch_failed.store(false, Ordering::Release);
-            watch_control.configure(&latest);
+            watch_control.configure(&latest, &watchers);
         }
 
         let scan_epoch = signals.epoch.load(Ordering::Acquire);
         state.watch_status = watch_control.status(&signals);
+        state.watch_policy = watch_control.policy();
         state.coalesced = signals.coalesced.load(Ordering::Relaxed);
-        let outcome = state.reconcile();
+        let mut outcome = state.reconcile();
+        // In polling mode the outcome of a pass is the outcome of a poll: a pass
+        // that failed to read anything means polling is not working, and backing
+        // off is better than scanning a broken tree at speed.
+        if watch_control.policy().should_poll() {
+            let before = watch_control.policy();
+            if outcome.health_failed {
+                watch_control.poll_failed();
+            } else {
+                watch_control.poll_succeeded();
+            }
+            let after = watch_control.policy();
+            // A change in the polling health is a health change, not a silent
+            // counter bump: without this, the snapshot that says "updates are
+            // unreliable" would never be published, because no source state moved.
+            if after.is_degraded() != before.is_degraded()
+                || after.failed_polls != before.failed_polls
+            {
+                outcome.health_changed = true;
+            }
+            state.watch_status = watch_control.status(&signals);
+            state.watch_policy = after;
+        }
         let Some(current) = signals.settings() else {
             break;
         };
@@ -985,8 +1319,71 @@ fn worker_loop<F>(
 
         if outcome.retry || signals.epoch.load(Ordering::Acquire) != scan_epoch {
             signals.signal();
+            continue;
+        }
+        // Wait for the next event, or for the poll interval when polling.
+        let wait = watch_control.policy();
+        if wait.should_poll() {
+            if !wait_for_debounced_or_timeout(&receiver, &signals, wait.poll_interval()) {
+                break;
+            }
+        } else if !wait_for_debounced_signal(&receiver, &signals) {
+            break;
         }
     }
+}
+
+/// Wait for a signal or a poll interval, whichever comes first.
+///
+/// Polling has no events to wake it, so the interval is the wake. A signal that
+/// arrives during the wait is honoured by returning early, but the wait is
+/// **always bounded** — delegating to [`wait_for_debounced_signal`] here would be
+/// a deadlock: that function blocks on an unbounded `recv()`, and in polling mode
+/// no further signal is guaranteed to arrive, so the worker would stop forever
+/// after the first stray signal. (This is the bug that stalled the first version.)
+fn wait_for_debounced_or_timeout(
+    receiver: &Receiver<()>,
+    signals: &Signals,
+    interval: Duration,
+) -> bool {
+    if signals.shutdown.load(Ordering::Acquire) {
+        return false;
+    }
+    let started = Instant::now();
+    let mut saw_signal = false;
+    loop {
+        if signals.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= interval {
+            break;
+        }
+        // After a signal, keep waiting for the rest of the debounce silence so a
+        // burst is coalesced into one pass rather than one pass per file.
+        let slice = if saw_signal {
+            (interval - elapsed).min(DEBOUNCE)
+        } else {
+            interval - elapsed
+        };
+        match receiver.recv_timeout(slice) {
+            Ok(()) => {
+                saw_signal = true;
+                if started.elapsed() >= interval {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if saw_signal {
+                    // Debounce silence reached: run the pass now.
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+    while receiver.try_recv().is_ok() {}
+    !signals.shutdown.load(Ordering::Acquire)
 }
 
 fn wait_for_debounced_signal(receiver: &Receiver<()>, signals: &Signals) -> bool {

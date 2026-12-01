@@ -185,6 +185,49 @@ fn close_to_tray_is_absent_by_default_and_roundtrips_when_set() {
 }
 
 #[test]
+fn limit_providers_distinguishes_absent_empty_and_selected() {
+    let absent: Preferences = serde_json::from_str("{}").unwrap();
+    assert_eq!(absent.limit_providers(), None);
+
+    let null: Preferences = serde_json::from_str(r#"{"limitProviders":null}"#).unwrap();
+    assert_eq!(null.limit_providers(), None);
+
+    let empty: Preferences = serde_json::from_str(r#"{"limitProviders":""}"#).unwrap();
+    assert_eq!(empty.limit_providers(), Some(Vec::new()));
+
+    let selected: Preferences =
+        serde_json::from_str(r#"{"limitProviders":" claude , codex "}"#).unwrap();
+    assert_eq!(selected.limit_providers(), Some(vec!["claude", "codex"]));
+}
+
+#[test]
+fn a_seeded_selection_survives_native_edits() {
+    let preferences: Preferences = serde_json::from_str(r#"{"future":{"retained":true}}"#).unwrap();
+    let seeded = preferences
+        .with_limit_providers_seeded(&["claude", "codex"])
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&seeded).unwrap();
+    assert_eq!(value["limitProviders"], "claude,codex");
+    assert_eq!(value["future"], serde_json::json!({"retained":true}));
+
+    let reparsed: Preferences = serde_json::from_slice(&seeded).unwrap();
+    assert_eq!(reparsed.limit_providers(), Some(vec!["claude", "codex"]));
+    let merged = reparsed
+        .with_native_edits(
+            &["claude".to_owned()],
+            "UTC",
+            &[],
+            false,
+            &ExportEdits::default(),
+            &token_monitor_lite::settings::SettingsEdits::default(),
+        )
+        .unwrap();
+    let edited: serde_json::Value = serde_json::from_slice(&merged).unwrap();
+    assert_eq!(edited["limitProviders"], "claude,codex");
+    assert_eq!(edited["future"], serde_json::json!({"retained":true}));
+}
+
+#[test]
 fn supported_native_edits_preserve_every_unedited_json_value() {
     let preferences: Preferences = serde_json::from_str(
         r#"{"clients":"claude","future":{"enabled":true,"value":null},"pluginState":[1,2]}"#,

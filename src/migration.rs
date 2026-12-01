@@ -215,6 +215,23 @@ pub fn stage_and_validate(
                     Err(_) => report.import = ImportState::Failed,
                 }
             }
+            ArtifactKind::LimitsHistory => {
+                // The staged file is validated read-only and never modified. Its
+                // content is adopted later, by the limits history store, so the
+                // report records only what this pass could prove about it.
+                let staged =
+                    run_root.join(&staged_artifacts.last().expect("staged artifact").staging_id);
+                match crate::limits::history::inspect_importable(&staged) {
+                    Ok(()) => {
+                        report.import = ImportState::NotAttempted;
+                        report.activation = ActivationState::Inactive;
+                    }
+                    Err(_) => {
+                        report.import = ImportState::Unsupported;
+                        report.activation = ActivationState::Inactive;
+                    }
+                }
+            }
             ArtifactKind::SessionUsageArchive => {
                 let semantic = artifact_root.join(SEMANTIC_ARCHIVE_FILE_NAME);
                 create_semantic_archive(artifact.path(), &semantic)?;
@@ -1152,6 +1169,11 @@ fn is_absolute_path_text(value: &str) -> bool {
 }
 
 fn is_semantically_supported(kind: ArtifactKind) -> bool {
+    // `LimitsHistory` is deliberately absent: its content *is* validated (see the
+    // match arm in `stage_and_validate`), but a failure to *copy* it must not
+    // abort a first-run import that also carries settings and sessions. A history
+    // database is recoverable — the reference itself falls back to in-memory
+    // observations when one cannot be opened — while a refused migration is not.
     matches!(
         kind,
         ArtifactKind::Settings | ArtifactKind::SessionUsageArchive
