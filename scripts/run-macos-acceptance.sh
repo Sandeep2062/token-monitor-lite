@@ -280,6 +280,14 @@ if kill -0 "$res_pid" 2>/dev/null; then
         after_s=$(to_seconds "$cpu_after")
         cpu_seconds=$(echo "$after_s - $before_s" | bc -l)
         cpu_percent=$(echo "scale=4; ($cpu_seconds / $IDLE_SECONDS) * 100" | bc -l)
+        # `bc` prints ".5500" for values below one, which is not valid JSON. The
+        # evidence file has to parse, so restore the leading zero.
+        case "$cpu_percent" in
+            .*) cpu_percent="0$cpu_percent" ;;
+        esac
+        case "$cpu_percent" in
+            -.*) cpu_percent="-0${cpu_percent#-}" ;;
+        esac
 
         printf 'idleCpuPercent\t%s\n' "$cpu_percent" >> "$MEASUREMENTS"
         printf 'idleRssKb\t%s\n' "$rss_after" >> "$MEASUREMENTS"
