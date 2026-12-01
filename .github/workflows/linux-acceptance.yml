@@ -77,8 +77,10 @@ jobs:
       # graceful close.
       - name: GUI acceptance
         run: |
+          # The harness requires a work root and report path that do not exist
+          # yet, so neither is pre-created here.
           work="$RUNNER_TEMP/linux-acceptance"
-          rm -rf "$work"; mkdir -p "$work"
+          rm -rf "$work"
           sha=$(sha256sum src/lib.rs | cut -d' ' -f1)
           python3 scripts/run-linux-acceptance.py gui \
             --binary "$PWD/target/release/token-monitor-lite" \
@@ -98,6 +100,8 @@ jobs:
           work="$root/evidence"
           sha=$(sha256sum src/lib.rs | cut -d' ' -f1)
           rm -rf "$root"; mkdir -p "$root"
+          # `evidence` is deliberately not created: the harness refuses a work
+          # root that already exists.
           python3 scripts/generate-acceptance-fixture.py --output "$root/fixture"
           python3 scripts/run-linux-resource-acceptance.py \
             --binary "$PWD/target/release/token-monitor-lite" \
@@ -112,7 +116,7 @@ jobs:
       - name: Package acceptance
         run: |
           work="$RUNNER_TEMP/linux-acceptance/package"
-          rm -rf "$work"; mkdir -p "$work"
+          rm -rf "$work"
           sha=$(sha256sum src/lib.rs | cut -d' ' -f1)
           python3 scripts/run-linux-package-acceptance.py \
             --binary "$PWD/target/release/token-monitor-lite" \
