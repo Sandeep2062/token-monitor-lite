@@ -19,20 +19,23 @@ import json
 from pathlib import Path
 import sys
 
-# (label, path relative to --work-root)
-PHASES = (
-    ("gui", "gui-report.json"),
-    ("resource", "resource/resource-report.json"),
-    ("package", "package/package-report.json"),
-)
+def render(work_root: Path, resource_work_root: Path | None = None) -> list[str]:
+    # Each entry is (label, report path, display path). The resource harness needs
+    # a work root that does not exist yet, so it writes outside the shared parent;
+    # its report is read from wherever it actually landed rather than assumed to
+    # sit beside the others.
+    phases: list[tuple[str, Path, str]] = [
+        ("gui", work_root / "gui-report.json", "gui-report.json"),
+        ("package", work_root / "package/package-report.json", "package/package-report.json"),
+    ]
+    if resource_work_root is not None:
+        report = resource_work_root / "resource-report.json"
+        phases.insert(1, ("resource", report, str(report)))
 
-
-def render(work_root: Path) -> list[str]:
     lines = ["### Linux acceptance", ""]
-    for label, relative in PHASES:
-        path = work_root / relative
+    for label, path, shown in phases:
         if not path.is_file():
-            lines.append(f"**{label}**: no report at `{relative}`")
+            lines.append(f"**{label}**: no report at `{shown}`")
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -62,8 +65,12 @@ def render(work_root: Path) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--work-root", required=True)
+    parser.add_argument("--resource-work-root")
     arguments = parser.parse_args()
-    for line in render(Path(arguments.work_root)):
+    resource = (
+        Path(arguments.resource_work_root) if arguments.resource_work_root else None
+    )
+    for line in render(Path(arguments.work_root), resource):
         print(line)
     return 0
 

@@ -4,10 +4,6 @@ on:
   workflow_dispatch:
   push:
     tags: ["v*"]
-    # TEMPORARY: this branch push is how the workflow gets exercised, because
-    # GitHub only registers a workflow for `workflow_dispatch` once it is on the
-    # default branch. Removed in the next commit.
-    branches: ["platform-acceptance"]
 
 permissions:
   contents: read
@@ -85,7 +81,7 @@ jobs:
           rm -rf "$work"; mkdir -p "$work"
           sha=$(sha256sum src/lib.rs | cut -d' ' -f1)
           python3 scripts/run-linux-acceptance.py gui \
-            --binary target/release/token-monitor-lite \
+            --binary "$PWD/target/release/token-monitor-lite" \
             --work-root "$work" \
             --report "$work/gui-report.json" \
             --source-snapshot-sha256 "$sha"
@@ -95,15 +91,18 @@ jobs:
       # fails the idle-wakeup budget.
       - name: Resource acceptance
         run: |
-          work="$RUNNER_TEMP/linux-acceptance/resource"
-          setup="$RUNNER_TEMP/linux-acceptance"
+          # A separate root from the GUI phase: the resource harness insists on a
+          # work root that does not exist yet, and the GUI report already lives
+          # under the shared parent.
+          root="$RUNNER_TEMP/linux-resource"
+          work="$root/evidence"
           sha=$(sha256sum src/lib.rs | cut -d' ' -f1)
-          rm -rf "$work" "$setup/fixture"; mkdir -p "$setup"
-          python3 scripts/generate-acceptance-fixture.py --output "$setup/fixture"
+          rm -rf "$root"; mkdir -p "$root"
+          python3 scripts/generate-acceptance-fixture.py --output "$root/fixture"
           python3 scripts/run-linux-resource-acceptance.py \
-            --binary target/release/token-monitor-lite \
-            --home "$setup/fixture/home" \
-            --fixture-root "$setup/fixture" \
+            --binary "$PWD/target/release/token-monitor-lite" \
+            --home "$root/fixture/home" \
+            --fixture-root "$root/fixture" \
             --work-root "$work" \
             --report "$work/resource-report.json" \
             --source-snapshot-sha256 "$sha"
@@ -116,14 +115,14 @@ jobs:
           rm -rf "$work"; mkdir -p "$work"
           sha=$(sha256sum src/lib.rs | cut -d' ' -f1)
           python3 scripts/run-linux-package-acceptance.py \
-            --binary target/release/token-monitor-lite \
-            --builder scripts/build-linux-packages.py \
-            --generator scripts/generate-acceptance-fixture.py \
-            --desktop packaging/linux/token-monitor-lite.desktop \
-            --metainfo packaging/linux/io.github.sandeep2062.TokenMonitorLite.metainfo.xml \
-            --icon packaging/linux/token-monitor-lite.svg \
-            --license LICENSE \
-            --notices THIRD_PARTY_NOTICES.md \
+            --binary "$PWD/target/release/token-monitor-lite" \
+            --builder "$PWD/scripts/build-linux-packages.py" \
+            --generator "$PWD/scripts/generate-acceptance-fixture.py" \
+            --desktop "$PWD/packaging/linux/token-monitor-lite.desktop" \
+            --metainfo "$PWD/packaging/linux/io.github.sandeep2062.TokenMonitorLite.metainfo.xml" \
+            --icon "$PWD/packaging/linux/token-monitor-lite.svg" \
+            --license "$PWD/LICENSE" \
+            --notices "$PWD/THIRD_PARTY_NOTICES.md" \
             --work-root "$work" \
             --report "$work/package-report.json" \
             --source-snapshot-sha256 "$sha"
@@ -166,6 +165,7 @@ jobs:
           name: linux-x86-64-acceptance
           path: |
             ${{ runner.temp }}/linux-acceptance/**
+            ${{ runner.temp }}/linux-resource/**
           if-no-files-found: warn
           retention-days: 30
 
@@ -174,4 +174,5 @@ jobs:
         run: |
           python3 scripts/summarize-linux-acceptance.py \
             --work-root "$RUNNER_TEMP/linux-acceptance" \
+            --resource-work-root "$RUNNER_TEMP/linux-resource/evidence" \
             >> "$GITHUB_STEP_SUMMARY"
