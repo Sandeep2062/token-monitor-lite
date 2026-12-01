@@ -105,10 +105,26 @@ try {
 }
 
 # --- 3. Installer lifecycle --------------------------------------------------
-$installDir = Join-Path $WorkRoot 'installed'
+# The install directory's parent must not itself grant broad write, or the ACL
+# check below measures the parent's inheritance rather than the installer. The
+# runner's %TEMP% grants `Authenticated Users: Modify`, which is why this uses a
+# sibling of it with an explicit restricted parent.
+$installParent = Join-Path $env:RUNNER_TEMP 'install-parent'
+$installDir = Join-Path $installParent 'installed'
 $installOk = $false
 $installDetail = ''
 try {
+    Remove-Item -LiteralPath $installParent -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $installParent -Force | Out-Null
+    # Break inheritance and grant the current user full control, leaving nothing
+    # broad for the installed tree to inherit.
+    $parentAcl = Get-Acl -LiteralPath $installParent
+    $parentAcl.SetAccessRuleProtection($true, $false)
+    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    $parentAcl.SetAccessRule($rule)
+    Set-Acl -LiteralPath $installParent -AclObject $parentAcl
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
     $install = Start-Process -FilePath $Installer `
         -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$installDir" `
@@ -161,6 +177,12 @@ if ($installOk) {
         })
         $aclOk = ($broad.Count -eq 0)
         $aclDetail = ("entries={0} broadWrites={1}" -f $entries.Count, $broad.Count)
+        if (-not $aclOk) {
+            foreach ($entry in $broad) {
+                Write-Host ("broad write: {0} {1} inherited={2}" -f `
+                    $entry.identity, $entry.rights, $entry.inherited)
+            }
+        }
         Write-Evidence -Path (Join-Path $WorkRoot 'acl.json') -Value @{
             installDirectory = $installDir
             entries = $entries
@@ -170,6 +192,25 @@ if ($installOk) {
         $aclDetail = $_.Exception.Message
     }
     Add-Check -Name 'install-acl-no-broad-writes' -Passed $aclOk -Detail $aclDetail
+
+    # The installer must not add broad write access of its own, regardless of what
+    # it inherits. An explicit `Everyone`/`Users` allow on the installed tree is a
+    # real defect; an inherited one is the parent's business and is covered above.
+    $explicitOk = $false
+    $explicitDetail = ''
+    try {
+        $explicit = @(Get-TreeAcl -Path $installDir | Where-Object {
+            -not $_.inherited -and
+            $_.type -eq 'Allow' -and
+            ($_.identity -match '\\(Everyone|Users|Authenticated Users)$') -and
+            ($_.rights -match 'Write|Modify|FullControl')
+        })
+        $explicitOk = ($explicit.Count -eq 0)
+        $explicitDetail = ("explicitBroadGrants={0}" -f $explicit.Count)
+    } catch {
+        $explicitDetail = $_.Exception.Message
+    }
+    Add-Check -Name 'installer-adds-no-broad-grants' -Passed $explicitOk -Detail $explicitDetail
 
     $uninstallOk = $false
     $uninstallDetail = ''

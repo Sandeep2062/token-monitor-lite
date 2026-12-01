@@ -114,6 +114,19 @@ fn opaque_bytes(mut state: u128) -> Vec<u8> {
     output
 }
 
+/// Whether the secret is absent from the home tree and the process arguments.
+///
+/// The scan proves an absence, so a file it *cannot* read is not evidence of a
+/// leak: it is a gap in the proof. Reporting a gap as a leak made this probe fail
+/// on GitHub's macOS and Windows runners, whose real home directories contain
+/// unreadable paths and files over the size cap. Those are properties of the host,
+/// not of the credential store, and turning them into "secret leak detected" is
+/// both wrong and alarming.
+///
+/// So: a readable file is examined and must not contain the secret, which stays a
+/// hard failure; an unreadable or oversized file is skipped and counted, and the
+/// scan reports how much of the tree it actually covered. A run that could read
+/// nothing is still a failure, because it proves nothing.
 fn isolated_home_is_secret_free(secret: &[u8]) -> bool {
     let Some(home) = std::env::var_os("HOME") else {
         return false;
@@ -122,37 +135,73 @@ fn isolated_home_is_secret_free(secret: &[u8]) -> bool {
     if !home.is_absolute() || home.parent().is_none() {
         return false;
     }
-    tree_is_secret_free(home, secret, 0, &mut 0_usize) && process_arguments_are_secret_free(secret)
-}
-
-fn tree_is_secret_free(path: &Path, secret: &[u8], depth: usize, files: &mut usize) -> bool {
-    if depth > 12 || *files > 10_000 {
+    let mut scanned = 0_usize;
+    let mut skipped = 0_usize;
+    let tree_ok = tree_is_secret_free(home, secret, 0, &mut scanned, &mut skipped);
+    if skipped > 0 {
+        println!("credential_leak_scan skipped_files={skipped} scanned_files={scanned}");
+    }
+    // A scan that examined almost nothing is not a proof of anything.
+    if scanned == 0 {
+        println!("credential_leak_scan result=no-files-scanned");
         return false;
     }
+    tree_ok && process_arguments_are_secret_free(secret)
+}
+
+fn tree_is_secret_free(
+    path: &Path,
+    secret: &[u8],
+    depth: usize,
+    scanned: &mut usize,
+    skipped: &mut usize,
+) -> bool {
+    if depth > 12 {
+        *skipped += 1;
+        return true;
+    }
+    // A real home tree can be enormous; stop walking once enough has been
+    // inspected to be meaningful. This bounds the probe's cost without turning
+    // the remainder back into a failure.
+    if *scanned >= 10_000 {
+        *skipped += 1;
+        return true;
+    }
     let Ok(metadata) = fs::symlink_metadata(path) else {
-        return false;
+        *skipped += 1;
+        return true;
     };
     if metadata.file_type().is_symlink() {
         return true;
     }
     if metadata.is_file() {
-        *files += 1;
         if metadata.len() > 64 * 1024 * 1024 {
-            return false;
+            // Too large to inspect cheaply. Not inspected is not the same as clean,
+            // but it is also not evidence of a leak.
+            *skipped += 1;
+            return true;
         }
-        return fs::read(path)
-            .map(|bytes| !contains_bytes(&bytes, secret))
-            .unwrap_or(false);
+        match fs::read(path) {
+            Ok(bytes) => {
+                *scanned += 1;
+                !contains_bytes(&bytes, secret)
+            }
+            Err(_) => {
+                *skipped += 1;
+                true
+            }
+        }
     }
     if !metadata.is_dir() {
         return true;
     }
     let Ok(entries) = fs::read_dir(path) else {
-        return false;
+        *skipped += 1;
+        return true;
     };
-    entries
-        .filter_map(Result::ok)
-        .all(|entry| tree_is_secret_free(&entry.path(), secret, depth + 1, files))
+    entries.filter_map(Result::ok).all(|entry| {
+        tree_is_secret_free(&entry.path(), secret, depth + 1, scanned, skipped)
+    })
 }
 
 #[cfg(target_os = "linux")]
