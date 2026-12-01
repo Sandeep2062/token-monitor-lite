@@ -1,0 +1,168 @@
+name: linux-acceptance
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# Linux was the only platform accepted by hand: `pixvault-vm` ran the GUI,
+# resource, credential and package harnesses, and GitHub Actions never did. That
+# makes it the platform most likely to rot, because nothing in CI would notice.
+#
+# Everything this job needs is a standard Ubuntu apt package, so the whole
+# acceptance can run on a hosted runner with no display attached: Xvfb supplies
+# the display, Matchbox the window manager, AT-SPI the accessibility bus, and
+# gnome-keyring the Secret Service.
+
+jobs:
+  linux-x86-64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+        with:
+          shared-key: linux-acceptance
+
+      # The GUI harness reads the accessibility tree through pyatspi, which is
+      # python3-pyatspi (a system package, not installable from pip in a venv
+      # without the gir typelib alongside it).
+      - name: Install display, accessibility and keyring prerequisites
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            xvfb matchbox-window-manager xdotool maim \
+            dbus dbus-x11 at-spi2-core python3-pyatspi gir1.2-atspi-2.0 \
+            gnome-keyring libsecret-tools \
+            libgtk-3-0 libxkbcommon-x11-0 libfontconfig1 \
+            zenity sqlite3
+          # The app links these directly; install them so the packaged binary is
+          # exercised against real system libraries rather than missing ones.
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libdbus-1-3 libxcb1 libx11-6 libxcb-cursor0 2>/dev/null || true
+          python3 -c 'import pyatspi; print("pyatspi ok")'
+          Xvfb -help >/dev/null 2>&1 && echo "Xvfb ok"
+          which matchbox-window-manager xdotool maim dbus-daemon gnome-keyring-daemon
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Check
+        run: cargo check --locked --all-targets --all-features
+
+      - name: Test
+        run: cargo test --locked --all-targets --all-features
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Release build
+        run: cargo build --locked --release --all-features
+
+      # 18 discrete GUI checks under Xvfb: navigation, settings validation and
+      # cancel, select-all/save over 100 sources, session search/paging, refresh,
+      # source error and recovery, About, keyboard focus, reopen persistence,
+      # graceful close.
+      - name: GUI acceptance
+        run: |
+          work="$RUNNER_TEMP/linux-acceptance"
+          rm -rf "$work"; mkdir -p "$work"
+          sha=$(sha256sum src/lib.rs | cut -d' ' -f1)
+          python3 scripts/run-linux-acceptance.py gui \
+            --binary target/release/token-monitor-lite \
+            --work-root "$work" \
+            --report "$work/gui-report.json" \
+            --source-snapshot-sha256 "$sha"
+
+      # Idle CPU, RSS, wakeups, disk writes, hidden mode and the update-latency
+      # budgets. Enabled by the event-driven delivery pass; a returning timer
+      # fails the idle-wakeup budget.
+      - name: Resource acceptance
+        run: |
+          work="$RUNNER_TEMP/linux-acceptance/resource"
+          setup="$RUNNER_TEMP/linux-acceptance"
+          sha=$(sha256sum src/lib.rs | cut -d' ' -f1)
+          rm -rf "$work" "$setup/fixture"; mkdir -p "$setup"
+          python3 scripts/generate-acceptance-fixture.py --output "$setup/fixture"
+          python3 scripts/run-linux-resource-acceptance.py \
+            --binary target/release/token-monitor-lite \
+            --home "$setup/fixture/home" \
+            --fixture-root "$setup/fixture" \
+            --work-root "$work" \
+            --report "$work/resource-report.json" \
+            --source-snapshot-sha256 "$sha"
+
+      # Builds the .deb and tarball, then installs the .deb and inspects the
+      # installed tree: no Electron/Chromium/webview runtime, correct metadata.
+      - name: Package acceptance
+        run: |
+          work="$RUNNER_TEMP/linux-acceptance/package"
+          rm -rf "$work"; mkdir -p "$work"
+          sha=$(sha256sum src/lib.rs | cut -d' ' -f1)
+          python3 scripts/run-linux-package-acceptance.py \
+            --binary target/release/token-monitor-lite \
+            --builder scripts/build-linux-packages.py \
+            --generator scripts/generate-acceptance-fixture.py \
+            --desktop packaging/linux/token-monitor-lite.desktop \
+            --metainfo packaging/linux/io.github.sandeep2062.TokenMonitorLite.metainfo.xml \
+            --icon packaging/linux/token-monitor-lite.svg \
+            --license LICENSE \
+            --notices THIRD_PARTY_NOTICES.md \
+            --work-root "$work" \
+            --report "$work/package-report.json" \
+            --source-snapshot-sha256 "$sha"
+
+      # A real Secret Service lifecycle on an isolated session bus. The script
+      # takes no arguments and signals through its exit code: 0 accepted,
+      # 2 blocked because the environment lacks a component, anything else a
+      # failure. Both outcomes are recorded, so a blocked run is visible rather
+      # than silently absent from the summary.
+      - name: Credential acceptance
+        run: |
+          mkdir -p "$RUNNER_TEMP/linux-acceptance"
+          set +e
+          python3 scripts/run-linux-credential-session.py 2>&1 | tee "$RUNNER_TEMP/linux-acceptance/credential.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          echo "credential_session_exit=$status" > "$RUNNER_TEMP/linux-acceptance/credential-status.txt"
+          case "$status" in
+            0) echo "CHECK credential-session=passed ok" ;;
+            2) echo "CHECK credential-session=blocked environment lacks a component" ;;
+            *) echo "CHECK credential-session=failed exit=$status"; exit 1 ;;
+          esac
+
+      - name: Inspect release artifact
+        run: |
+          exe=target/release/token-monitor-lite
+          file "$exe"
+          ls -l "$exe"
+          sha256sum "$exe"
+          # Reject an Electron/Chromium/webview runtime, as the macOS job does.
+          if strings "$exe" | grep -Ei 'electron\.asar|electron fuses|Electron Framework|org\.electron|libcef|cefclient|tokscale-core|node_modules/electron'; then
+            echo "forbidden runtime string found"; exit 1
+          fi
+          echo "--- direct NEEDED entries ---"
+          readelf -d "$exe" | grep NEEDED || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: linux-x86-64-acceptance
+          path: |
+            ${{ runner.temp }}/linux-acceptance/**
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Summarize
+        if: always()
+        run: |
+          python3 scripts/summarize-linux-acceptance.py \
+            --work-root "$RUNNER_TEMP/linux-acceptance" \
+            >> "$GITHUB_STEP_SUMMARY"
