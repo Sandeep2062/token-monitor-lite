@@ -22,4 +22,8 @@ codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"
 
 ditto -c -k --keepParent "$app" "$root/dist/token-monitor-lite-${version}-macos-arm64-unsigned.zip"
-shasum -a 256 "$root/dist/token-monitor-lite-0.1.0-macos-arm64-unsigned.zip"
+
+# Print the digest of the archive that was just built. This used to hardcode
+# `0.1.0`, so any other version's tag made the line fail under `set -eu` and the
+# whole macOS release job died after signing succeeded.
+shasum -a 256 "$root/dist/token-monitor-lite-${version}-macos-arm64-unsigned.zip"

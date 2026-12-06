@@ -60,7 +60,15 @@ function Get-TreeAcl {
 # Build the name from codepoints so this file stays ASCII. Covers Greek, CJK,
 # Cyrillic and an emoji, which is the range NTFS and the UTF-16 boundary must
 # all carry through correctly.
-$nonAsciiName = [string]::new([char[]]@(0x0394, 0x65E5, 0x0416, 0x1F600))
+#
+# The emoji is appended as a real string literal rather than as a [char]: U+1F600
+# is outside the BMP, so it is two UTF-16 code units and `[char]` rejects it with
+# "Value was either too large or too small" (the first version of this script did
+# exactly that and failed on the runner).
+$bmp = [string]::new([char[]]@(0x0394, 0x65E5, 0x0416))
+$emoji = [System.Char]::ConvertFromUtf32(0x1F600)
+$expected = $bmp + $emoji
+$nonAsciiName = $expected
 $nonAsciiRoot = Join-Path $WorkRoot "nonascii-$nonAsciiName"
 try {
     New-Item -ItemType Directory -Path $nonAsciiRoot -Force | Out-Null
@@ -68,9 +76,8 @@ try {
     # survive. A lossy ANSI conversion anywhere in the stack shows up here.
     $leaf = [System.IO.Path]::GetFileName($nonAsciiRoot)
     $restored = $leaf.Substring('nonascii-'.Length)
-    $expected = -join ([char[]]@(0x0394, 0x65E5, 0x0416, 0x1F600))
     Add-Check -Name 'non-ascii-path-roundtrip' -Passed ($restored -ceq $expected) `
-        -Detail ("len={0}" -f $restored.Length)
+        -Detail ("len={0} codepoints={1}" -f $restored.Length, $restored.Length)
 } catch {
     Add-Check -Name 'non-ascii-path-roundtrip' -Passed $false -Detail $_.Exception.Message
 }
@@ -98,10 +105,26 @@ try {
 }
 
 # --- 3. Installer lifecycle --------------------------------------------------
-$installDir = Join-Path $WorkRoot 'installed'
+# The install directory's parent must not itself grant broad write, or the ACL
+# check below measures the parent's inheritance rather than the installer. The
+# runner's %TEMP% grants `Authenticated Users: Modify`, which is why this uses a
+# sibling of it with an explicit restricted parent.
+$installParent = Join-Path $env:RUNNER_TEMP 'install-parent'
+$installDir = Join-Path $installParent 'installed'
 $installOk = $false
 $installDetail = ''
 try {
+    Remove-Item -LiteralPath $installParent -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $installParent -Force | Out-Null
+    # Break inheritance and grant the current user full control, leaving nothing
+    # broad for the installed tree to inherit.
+    $parentAcl = Get-Acl -LiteralPath $installParent
+    $parentAcl.SetAccessRuleProtection($true, $false)
+    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    $parentAcl.SetAccessRule($rule)
+    Set-Acl -LiteralPath $installParent -AclObject $parentAcl
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
     $install = Start-Process -FilePath $Installer `
         -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$installDir" `
@@ -143,14 +166,23 @@ if ($installOk) {
     $aclOk = $false
     $aclDetail = ''
     try {
+        # Force arrays at both levels. Under `Set-StrictMode -Version 2.0` a
+        # pipeline that yields one object is that object, not a collection, so
+        # `.Count` is missing and the check threw instead of reporting.
         $entries = @(Get-TreeAcl -Path $installDir)
-        $broad = $entries | Where-Object {
+        $broad = @($entries | Where-Object {
             $_.type -eq 'Allow' -and
             ($_.identity -match '\\(Everyone|Users|Authenticated Users)$') -and
             ($_.rights -match 'Write|Modify|FullControl')
-        }
+        })
         $aclOk = ($broad.Count -eq 0)
         $aclDetail = ("entries={0} broadWrites={1}" -f $entries.Count, $broad.Count)
+        if (-not $aclOk) {
+            foreach ($entry in $broad) {
+                Write-Host ("broad write: {0} {1} inherited={2}" -f `
+                    $entry.identity, $entry.rights, $entry.inherited)
+            }
+        }
         Write-Evidence -Path (Join-Path $WorkRoot 'acl.json') -Value @{
             installDirectory = $installDir
             entries = $entries
@@ -160,6 +192,25 @@ if ($installOk) {
         $aclDetail = $_.Exception.Message
     }
     Add-Check -Name 'install-acl-no-broad-writes' -Passed $aclOk -Detail $aclDetail
+
+    # The installer must not add broad write access of its own, regardless of what
+    # it inherits. An explicit `Everyone`/`Users` allow on the installed tree is a
+    # real defect; an inherited one is the parent's business and is covered above.
+    $explicitOk = $false
+    $explicitDetail = ''
+    try {
+        $explicit = @(Get-TreeAcl -Path $installDir | Where-Object {
+            -not $_.inherited -and
+            $_.type -eq 'Allow' -and
+            ($_.identity -match '\\(Everyone|Users|Authenticated Users)$') -and
+            ($_.rights -match 'Write|Modify|FullControl')
+        })
+        $explicitOk = ($explicit.Count -eq 0)
+        $explicitDetail = ("explicitBroadGrants={0}" -f $explicit.Count)
+    } catch {
+        $explicitDetail = $_.Exception.Message
+    }
+    Add-Check -Name 'installer-adds-no-broad-grants' -Passed $explicitOk -Detail $explicitDetail
 
     $uninstallOk = $false
     $uninstallDetail = ''
@@ -200,8 +251,16 @@ $credWrite = & cargo test --locked --all-features --test credentials `
     native_adapter_completes_real_store_lifecycle_without_leaking_secret -- --ignored --nocapture 2>&1
 $credWriteText = ($credWrite | Out-String)
 $credWritePassed = ($LASTEXITCODE -eq 0) -and ($credWriteText -match 'credential_lifecycle=')
+if (-not $credWritePassed) {
+    # "failed" alone is not actionable; the stage decides whether this is a real
+    # backend bug or an environment limitation.
+    Write-Host '--- credential lifecycle output ---'
+    Write-Host $credWriteText
+    Write-Host '--- end credential lifecycle output ---'
+}
+$credStage = if ($credWriteText -match 'stage=([a-z-]+)') { $Matches[1] } else { 'no stage' }
 Add-Check -Name 'credential-manager-lifecycle' -Passed $credWritePassed `
-    -Detail $(if ($credWritePassed) { 'write-read-delete' } else { 'failed' })
+    -Detail $(if ($credWritePassed) { 'write-read-delete' } else { "failed at $credStage" })
 Remove-Item Env:\TOKEN_MONITOR_LIVE_CREDENTIAL_WRITE -ErrorAction SilentlyContinue
 
 # --- 5. GUI smoke ------------------------------------------------------------

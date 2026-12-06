@@ -902,6 +902,96 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
+    /// The release workflow publishes every platform asset in one release plus a
+    /// single `SHA256SUMS`, and *no* per-asset GitHub `digest` field. That is the
+    /// exact shape the updater has to accept, so this test builds it from the
+    /// same `sha256sum *` line format the workflow produces and drives the real
+    /// check-then-download path.
+    ///
+    /// It asserts the two things that would break a release silently: the sums
+    /// file must be found among all the other assets, and the asset named in it
+    /// must be matched by exact file name (the three platforms ship different
+    /// suffixes for the same version).
+    #[test]
+    fn release_layout_with_one_sums_file_and_no_per_asset_digest_is_accepted() {
+        let version = "0.3.0";
+        let base = format!(
+            "https://github.com/Sandeep2062/token-monitor-lite/releases/download/v{version}"
+        );
+        let bytes = payload();
+        let asset = "token-monitor-lite-0.3.0-windows-x64-setup.exe";
+        // The other two platforms are present in the same release. The updater
+        // must pick the Windows one and must not be confused by the Linux or
+        // macOS names that also appear in SHA256SUMS.
+        let other_linux = "token-monitor-lite_0.3.0_amd64.deb";
+        let other_macos = "token-monitor-lite-0.3.0-macos-arm64-unsigned.zip";
+
+        let sums = format!(
+            "{}  {asset}\n{}  {other_linux}\n{}  {other_macos}\n",
+            digest(&bytes),
+            digest(b"linux bytes"),
+            digest(b"macos bytes")
+        );
+
+        let json = release_json_full(
+            version,
+            &format!(
+                "{},{},{},{}",
+                asset_json(asset, version, bytes.len(), None),
+                asset_json(other_linux, version, 12, None),
+                asset_json(other_macos, version, 11, None),
+                asset_json("SHA256SUMS", version, sums.len(), None),
+            ),
+        );
+        let transport = FakeTransport::new([
+            (super::RELEASES_API.to_owned(), json.clone().into_bytes()),
+            (format!("{base}/SHA256SUMS"), sums.into_bytes()),
+            (format!("{base}/{asset}"), bytes.clone()),
+        ]);
+
+        let check = check_for_update("0.2.0", UpdatePlatform::Windows, &transport)
+            .expect("check")
+            .expect("an update");
+        assert_eq!(check.asset.name, asset);
+        assert!(
+            check.asset.digest.is_none(),
+            "the workflow publishes no per-asset digest"
+        );
+        assert!(
+            check.checksums.is_some(),
+            "SHA256SUMS must be found among the other assets"
+        );
+
+        let root = temp_root("release-layout");
+        let path = download_update(&check, &root, &transport).expect("download");
+        assert_eq!(std::fs::read(&path).expect("read"), bytes);
+        // The verified digest is recorded beside the artifact so installation can
+        // re-check the bytes it is about to run.
+        assert_eq!(
+            std::fs::read_to_string(path.with_file_name(format!("{asset}.sha256")))
+                .expect("sidecar")
+                .trim(),
+            digest(&bytes)
+        );
+
+        // A tampered sums entry for this asset must be refused.
+        let tampered = format!("{}  {asset}\n", digest(b"not the real bytes"));
+        let transport = FakeTransport::new([
+            (super::RELEASES_API.to_owned(), json.clone().into_bytes()),
+            (format!("{base}/SHA256SUMS"), tampered.into_bytes()),
+            (format!("{base}/{asset}"), bytes.clone()),
+        ]);
+        let check = check_for_update("0.2.0", UpdatePlatform::Windows, &transport)
+            .expect("check")
+            .expect("an update");
+        let root = temp_root("release-layout-tampered");
+        assert_eq!(
+            download_update(&check, &root, &transport),
+            Err(UpdateError::DigestMismatch)
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
     #[test]
     fn sums_file_is_a_verified_fallback() {
         let bytes = payload();
@@ -1178,7 +1268,7 @@ mod tests {
             .expect("read_dir")
             .filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name != &"token-monitor-lite-0.2.0-macos-arm64-unsigned.zip")
+            .filter(|name| name.as_str() != "token-monitor-lite-0.2.0-macos-arm64-unsigned.zip")
             .filter(|name| !name.ends_with(".sha256"))
             .collect();
         assert!(
