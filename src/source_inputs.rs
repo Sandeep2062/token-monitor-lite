@@ -30,6 +30,7 @@ use crate::parsers::{CostStatus, ReaderError, ResponseUsage};
 use crate::runtime::MonitoredSource;
 use crate::sources::SourceFormat;
 use chrono::DateTime;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder, StreamingDecoder};
@@ -2530,10 +2531,7 @@ fn read_kilo(path: &Path) -> Result<Arc<[ResponseUsage]>, SqliteSourceError> {
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let session_id: String = row.get(1)?;
-            let data = row
-                .get_ref(2)?
-                .as_bytes()
-                .map_err(|_| SqliteSourceError::Invalid)?;
+            let data = sqlite_bytes(row.get_ref(2)?)?;
             if data.len() > MAX_RECORD_BYTES {
                 return Err(SqliteSourceError::Capacity);
             }
@@ -3211,10 +3209,7 @@ fn read_mimo(path: &Path) -> Result<Arc<[ResponseUsage]>, SqliteSourceError> {
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let session: String = row.get(1)?;
-            let data = row
-                .get_ref(2)?
-                .as_bytes()
-                .map_err(|_| SqliteSourceError::Invalid)?;
+            let data = sqlite_bytes(row.get_ref(2)?)?;
             if data.len() > MAX_RECORD_BYTES {
                 return Err(SqliteSourceError::Capacity);
             }
@@ -4115,6 +4110,15 @@ fn map_mimo_error(error: ReaderError) -> SqliteSourceError {
     }
 }
 
+/// OpenCode stores message JSON in a `data` column. Current builds declare it
+/// TEXT, older ones stored BLOB, so both storage classes are valid here.
+fn sqlite_bytes<'a>(value: ValueRef<'a>) -> Result<&'a [u8], SqliteSourceError> {
+    match value {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Ok(bytes),
+        _ => Err(SqliteSourceError::Invalid),
+    }
+}
+
 fn read_opencode_current(
     connection: &Connection,
     reader: &mut OpenCodeReader,
@@ -4158,10 +4162,7 @@ fn read_opencode_current(
             let id: String = row.get(0)?;
             let session: String = row.get(1)?;
             let kind: String = row.get(2)?;
-            let data = row
-                .get_ref(3)?
-                .as_bytes()
-                .map_err(|_| SqliteSourceError::Invalid)?;
+            let data = sqlite_bytes(row.get_ref(3)?)?;
             if data.len() > MAX_RECORD_BYTES {
                 return Err(SqliteSourceError::Capacity);
             }
@@ -4235,10 +4236,7 @@ fn read_opencode_legacy(
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let session: String = row.get(1)?;
-            let data = row
-                .get_ref(2)?
-                .as_bytes()
-                .map_err(|_| SqliteSourceError::Invalid)?;
+            let data = sqlite_bytes(row.get_ref(2)?)?;
             if data.len() > MAX_RECORD_BYTES {
                 return Err(SqliteSourceError::Capacity);
             }

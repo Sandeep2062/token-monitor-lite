@@ -78,6 +78,33 @@ fn current_v2_message_splits_reasoning_from_inclusive_output() {
 }
 
 #[test]
+fn session_message_schema_keeps_reasoning_disjoint_from_output() {
+    let data = payload(json!({
+        "model": {"id": "hy4-flash-free", "providerID": "opencode"},
+        "time": {"created": 1_796_000_000_000_i64},
+        "tokens": {
+            "input": 10883,
+            "output": 43,
+            "reasoning": 216,
+            "cache": {"read": 512, "write": 0}
+        }
+    }));
+    let record = record("msg_1", "ses_1", OpenCodeKind::Assistant, &data, None);
+    let row = normalize_record(&record).unwrap().expect("supported usage");
+
+    assert_eq!(
+        row.tokens,
+        TokenCounts {
+            input: 10883,
+            output: 43,
+            cache_read: 512,
+            cache_write: 0,
+            reasoning: 216,
+        }
+    );
+}
+
+#[test]
 fn legacy_top_level_model_and_column_timestamp_are_supported() {
     let data = payload(json!({
         "role": "assistant",

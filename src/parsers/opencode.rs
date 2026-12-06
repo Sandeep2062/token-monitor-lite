@@ -103,9 +103,16 @@ pub fn normalize_record(record: &OpenCodeRecord<'_>) -> Result<Option<ResponseUs
     let input = required_u64(tokens, "input")?;
     let inclusive_output = required_u64(tokens, "output")?;
     let reasoning = optional_u64(tokens, "reasoning")?;
-    let output = inclusive_output
-        .checked_sub(reasoning)
-        .ok_or(ReaderError::Declined("OpenCode reasoning/output"))?;
+    // OpenCode's newest `session_message` payloads omit `role` and store
+    // `reasoning` disjoint from `output`. Older rows (fixtures and the legacy
+    // `message` table) carry `role` and count reasoning inside output.
+    let output = if object.contains_key("role") {
+        inclusive_output
+            .checked_sub(reasoning)
+            .ok_or(ReaderError::Declined("OpenCode reasoning/output"))?
+    } else {
+        inclusive_output
+    };
     let cache = match tokens.get("cache") {
         Some(Value::Object(cache)) => cache,
         Some(Value::Null) | None => {
