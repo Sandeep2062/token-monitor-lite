@@ -3,7 +3,7 @@
 //! rows are never guessed to be duplicates, and conflicts are withheld.
 
 use crate::accounting::{SessionKey, TokenCounts, TokenDelta};
-use crate::parsers::ResponseUsage;
+use crate::parsers::{CostStatus, ResponseUsage};
 use crate::sources::{
     ObservationSourceState, RetainedPeriodUsage, SourceFormat, SourceId, SourceSnapshot,
 };
@@ -61,6 +61,12 @@ pub struct DayModelRollup {
     pub model: String,
     pub tokens: TokenCounts,
     pub cache_write_1h: u64,
+    /// Provider-reported cost summed over the rows that carried one.
+    pub cost_nano_usd: i128,
+    /// Tokens accounted for by `cost_nano_usd`. When this equals the rollup's
+    /// token total the cost is complete; otherwise part of the group is
+    /// unpriced and the UI keeps the two apart.
+    pub cost_tokens: u64,
     pub first_seen_ms: i64,
     pub last_seen_ms: i64,
     pub sources: Arc<[SourceRef]>,
@@ -72,6 +78,8 @@ pub struct SessionModelRollup {
     pub model: String,
     pub tokens: TokenCounts,
     pub cache_write_1h: u64,
+    pub cost_nano_usd: i128,
+    pub cost_tokens: u64,
     pub first_seen_ms: i64,
     pub last_seen_ms: i64,
     pub sources: Arc<[SourceRef]>,
@@ -308,9 +316,22 @@ struct CanonicalRow {
 struct RollupAccumulator {
     tokens: TokenCounts,
     cache_write_1h: u64,
+    cost_nano_usd: i128,
+    cost_tokens: u64,
     first_seen_ms: Option<i64>,
     last_seen_ms: Option<i64>,
     sources: BTreeSet<SourceRef>,
+}
+
+fn billed_tokens(tokens: TokenCounts) -> u64 {
+    u64::try_from(
+        u128::from(tokens.input)
+            .saturating_add(u128::from(tokens.output))
+            .saturating_add(u128::from(tokens.cache_read))
+            .saturating_add(u128::from(tokens.cache_write))
+            .saturating_add(u128::from(tokens.reasoning)),
+    )
+    .unwrap_or(u64::MAX)
 }
 
 impl RollupAccumulator {
@@ -323,6 +344,19 @@ impl RollupAccumulator {
             .cache_write_1h
             .checked_add(row.usage.cache_write_1h)
             .ok_or(AggregationError::Overflow)?;
+        match &row.usage.cost {
+            CostStatus::Reported(nano) | CostStatus::Estimated(nano) => {
+                self.cost_nano_usd = self
+                    .cost_nano_usd
+                    .checked_add(i128::from(*nano))
+                    .ok_or(AggregationError::Overflow)?;
+                self.cost_tokens = self
+                    .cost_tokens
+                    .checked_add(billed_tokens(row.usage.tokens))
+                    .ok_or(AggregationError::Overflow)?;
+            }
+            CostStatus::Unavailable => {}
+        }
         self.first_seen_ms = Some(self.first_seen_ms.map_or(row.usage.timestamp_ms, |old| {
             old.min(row.usage.timestamp_ms)
         }));
@@ -532,6 +566,8 @@ fn aggregate_sources(
                     model,
                     tokens: value.tokens,
                     cache_write_1h: value.cache_write_1h,
+                    cost_nano_usd: value.cost_nano_usd,
+                    cost_tokens: value.cost_tokens,
                     first_seen_ms,
                     last_seen_ms,
                     sources: value.sources.into_iter().collect::<Vec<_>>().into(),
@@ -549,6 +585,8 @@ fn aggregate_sources(
                     model,
                     tokens: value.tokens,
                     cache_write_1h: value.cache_write_1h,
+                    cost_nano_usd: value.cost_nano_usd,
+                    cost_tokens: value.cost_tokens,
                     first_seen_ms,
                     last_seen_ms,
                     sources: value.sources.into_iter().collect::<Vec<_>>().into(),

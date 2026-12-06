@@ -536,6 +536,16 @@ impl CostEstimate {
         }
     }
 
+    /// A complete cost supplied by the source record. No catalog lookup is
+    /// involved, so this is `Actual` even when the amount is zero.
+    pub fn reported(nano_usd: i128) -> Self {
+        Self {
+            nano_usd,
+            unpriced_tokens: 0,
+            provenance: Some(CostProvenance::Actual),
+        }
+    }
+
     pub fn merge(self, other: Self) -> Self {
         let nano_usd = self.nano_usd.saturating_add(other.nano_usd);
         let unpriced_tokens = self.unpriced_tokens.saturating_add(other.unpriced_tokens);

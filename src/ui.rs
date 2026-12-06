@@ -3617,6 +3617,17 @@ fn session_row(
 ) -> SessionRow {
     let cache = u128::from(row.tokens.cache_read) + u128::from(row.tokens.cache_write);
     let meta = session_meta.lookup(&row.key.client, &row.key.session);
+    let total = tracked_total(row.tokens);
+    let cost = if row.cost_tokens > 0 && u128::from(row.cost_tokens) >= total {
+        CostEstimate::reported(row.cost_nano_usd)
+    } else {
+        estimate(
+            pricing.resolve(Some(row.key.client.as_str()), &row.model),
+            row.tokens,
+            row.cache_write_1h,
+            None,
+        )
+    };
     SessionRow {
         identity: identity(row),
         selection_key: selection_key_for(row),
@@ -3629,13 +3640,7 @@ fn session_row(
         cache: format_number(cache),
         reasoning: format_number(u128::from(row.tokens.reasoning)),
         tracked_tokens: format_number(tracked_total(row.tokens)),
-        cost: estimate(
-            pricing.resolve(Some(row.key.client.as_str()), &row.model),
-            row.tokens,
-            row.cache_write_1h,
-            None,
-        )
-        .format(),
+        cost: cost.format(),
     }
 }
 

@@ -24,6 +24,15 @@ pub struct ModelUsage {
     pub cost: CostEstimate,
 }
 
+#[derive(Default)]
+struct ModelTotals {
+    tokens: TokenCounts,
+    total: u128,
+    cache_write_1h: u64,
+    reported_nano: i128,
+    reported_tokens: u64,
+}
+
 /// Period-scoped model totals. Native session usage replaces a retained
 /// session's models only when that session has native usage in the period
 /// window; retained model remainders stay explicitly unclassified.
@@ -53,7 +62,7 @@ pub fn model_breakdown(
         }
     }
 
-    let mut totals: BTreeMap<(String, String), (TokenCounts, u128, u64)> = BTreeMap::new();
+    let mut totals: BTreeMap<(String, String), ModelTotals> = BTreeMap::new();
     for row in snapshot.day_models.iter() {
         if !in_window(row.day) {
             continue;
@@ -61,14 +70,22 @@ pub fn model_breakdown(
         let value = totals
             .entry((row.client.clone(), row.model.clone()))
             .or_default();
-        value.0 = add_tokens(value.0, row.tokens)?;
-        value.1 = value
-            .1
+        value.tokens = add_tokens(value.tokens, row.tokens)?;
+        value.total = value
+            .total
             .checked_add(token_total(row.tokens))
             .ok_or(AnalyticsError::Overflow)?;
-        value.2 = value
-            .2
+        value.cache_write_1h = value
+            .cache_write_1h
             .checked_add(row.cache_write_1h)
+            .ok_or(AnalyticsError::Overflow)?;
+        value.reported_nano = value
+            .reported_nano
+            .checked_add(row.cost_nano_usd)
+            .ok_or(AnalyticsError::Overflow)?;
+        value.reported_tokens = value
+            .reported_tokens
+            .checked_add(row.cost_tokens)
             .ok_or(AnalyticsError::Overflow)?;
     }
 
@@ -87,8 +104,8 @@ pub fn model_breakdown(
             let value = totals
                 .entry((row.client.clone(), model.model.clone()))
                 .or_default();
-            value.0 = add_tokens(
-                value.0,
+            value.tokens = add_tokens(
+                value.tokens,
                 TokenCounts {
                     input: model.input,
                     output: model.output,
@@ -97,8 +114,8 @@ pub fn model_breakdown(
                     reasoning: 0,
                 },
             )?;
-            value.1 = value
-                .1
+            value.total = value
+                .total
                 .checked_add(u128::from(model.total))
                 .ok_or(AnalyticsError::Overflow)?;
             covered = covered
@@ -110,8 +127,8 @@ pub fn model_breakdown(
             let value = totals
                 .entry((row.client.clone(), "Unclassified".to_owned()))
                 .or_default();
-            value.1 = value
-                .1
+            value.total = value
+                .total
                 .checked_add(remainder)
                 .ok_or(AnalyticsError::Overflow)?;
         }
@@ -119,23 +136,27 @@ pub fn model_breakdown(
 
     let mut rows = totals
         .into_iter()
-        .filter(|(_, (tokens, total, _))| *total > 0 || token_total(*tokens) > 0)
-        .map(|((client, model), (tokens, total, cache_write_1h))| {
+        .filter(|(_, totals)| totals.total > 0 || token_total(totals.tokens) > 0)
+        .map(|((client, model), totals)| {
             let cost = if model == "Unclassified" {
-                CostEstimate::unpriced(u64::try_from(total).unwrap_or(u64::MAX))
+                CostEstimate::unpriced(u64::try_from(totals.total).unwrap_or(u64::MAX))
+            } else if totals.reported_tokens > 0
+                && u128::from(totals.reported_tokens) >= totals.total
+            {
+                CostEstimate::reported(totals.reported_nano)
             } else {
                 estimate(
                     pricing.resolve(Some(client.as_str()), &model),
-                    tokens,
-                    cache_write_1h,
+                    totals.tokens,
+                    totals.cache_write_1h,
                     None,
                 )
             };
             ModelUsage {
                 client,
                 model,
-                tokens,
-                total,
+                tokens: totals.tokens,
+                total: totals.total,
                 cost,
             }
         })
@@ -576,6 +597,7 @@ mod tests {
     use super::{UsagePeriod, period_totals};
     use crate::accounting::{SessionKey, TokenCounts};
     use crate::aggregation::{CanonicalSnapshot, DayModelRollup, SessionDayRollup, SourceRef};
+    use crate::pricing::{CostProvenance, PricingCatalog};
     use crate::sources::{RetainedModelUsage, RetainedPeriod, RetainedPeriodUsage};
     use std::sync::Arc;
 
@@ -665,6 +687,46 @@ mod tests {
         row
     }
 
+    #[test]
+    fn reported_cost_is_shown_without_a_catalog_entry() {
+        let row = DayModelRollup {
+            day: chrono::NaiveDate::parse_from_str("2026-11-13", "%Y-%m-%d").expect("test day"),
+            client: "commandcode".to_owned(),
+            model: "deepseek-v4.1-flash".to_owned(),
+            tokens: TokenCounts {
+                input: 1_000,
+                ..TokenCounts::default()
+            },
+            cache_write_1h: 0,
+            cost_nano_usd: 3_000_000_000,
+            cost_tokens: 1_000,
+            first_seen_ms: at("2026-11-13"),
+            last_seen_ms: at("2026-11-13"),
+            sources: Arc::<[SourceRef]>::from([]),
+        };
+        let canonical = CanonicalSnapshot {
+            generation: 1,
+            timezone_name: "UTC".to_owned(),
+            totals: TokenCounts::default(),
+            cache_write_1h: 0,
+            day_models: vec![row].into(),
+            session_models: Arc::from([]),
+            session_days: Arc::from([]),
+            retained_periods: Arc::from([]),
+            sources: Arc::from([]),
+        };
+        let rows = super::model_breakdown(
+            &canonical,
+            UsagePeriod::AllTime,
+            at("2027-01-01"),
+            &PricingCatalog::empty(),
+        )
+        .expect("breakdown");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cost.provenance, Some(CostProvenance::Actual));
+        assert_eq!(rows[0].cost.format(), "$3.00");
+    }
+
     fn model_day(day: &str, client: &str, model: &str, input: u64) -> DayModelRollup {
         DayModelRollup {
             day: chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").expect("test day"),
@@ -675,6 +737,8 @@ mod tests {
                 ..TokenCounts::default()
             },
             cache_write_1h: 0,
+            cost_nano_usd: 0,
+            cost_tokens: 0,
             first_seen_ms: 0,
             last_seen_ms: 0,
             sources: Arc::<[SourceRef]>::from([]),

@@ -40,6 +40,8 @@ fn snapshot(rows: Vec<(chrono::NaiveDate, &str, &str, TokenCounts)>) -> Canonica
             model: model.to_owned(),
             tokens: value,
             cache_write_1h: 0,
+            cost_nano_usd: 0,
+            cost_tokens: 0,
             first_seen_ms: NOW_MS,
             last_seen_ms: NOW_MS,
             sources: Arc::<[SourceRef]>::from([]),
