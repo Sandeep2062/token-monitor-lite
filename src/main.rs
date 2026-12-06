@@ -92,25 +92,53 @@ fn run(
         // the backend to register one: nothing may depend on an invisible icon.
         tray.set_shown(tray_capable);
         sync_tray(tray, &tray_state, &presentation(&controller));
+        // Slint's Linux tray backend invokes these callbacks from its own D-Bus
+        // thread. A Slint window must be touched on the event-loop thread, so
+        // each handler posts an empty closure and looks the delivery pass up
+        // there — the same thread-local pattern the publish observer uses. The
+        // closure stays `Send` because it captures nothing.
         {
-            let application = application.clone();
-            let weak = window.as_weak();
-            let controller = controller.clone();
-            tray.on_refresh_now(move || {
-                if let Some(application) = application.as_ref()
-                    && let Err(error) = application.submit(ApplicationCommand::Refresh)
-                {
-                    show_submit_error(&weak, &controller, error);
-                }
+            tray.on_open_window(|| {
+                let _ = slint::invoke_from_event_loop(|| {
+                    DELIVERY.with(|slot| {
+                        if let Some(delivery) = slot.borrow().as_ref() {
+                            delivery.show_window();
+                        }
+                    });
+                });
             });
         }
         {
-            let weak_tray = std::rc::Rc::downgrade(tray_handle);
-            tray.on_quit_app(move || {
-                if let Some(tray) = weak_tray.upgrade() {
-                    tray.set_shown(false);
-                }
-                let _ = slint::quit_event_loop();
+            tray.on_toggle_window(|| {
+                let _ = slint::invoke_from_event_loop(|| {
+                    DELIVERY.with(|slot| {
+                        if let Some(delivery) = slot.borrow().as_ref() {
+                            delivery.toggle_window();
+                        }
+                    });
+                });
+            });
+        }
+        {
+            tray.on_refresh_now(|| {
+                let _ = slint::invoke_from_event_loop(|| {
+                    DELIVERY.with(|slot| {
+                        if let Some(delivery) = slot.borrow().as_ref() {
+                            delivery.refresh_now();
+                        }
+                    });
+                });
+            });
+        }
+        {
+            tray.on_quit_app(|| {
+                let _ = slint::invoke_from_event_loop(|| {
+                    DELIVERY.with(|slot| {
+                        if let Some(delivery) = slot.borrow().as_ref() {
+                            delivery.quit_app();
+                        }
+                    });
+                });
             });
         }
     }
@@ -1025,6 +1053,51 @@ impl Delivery {
             visibility: Rc::new(std::cell::Cell::new(RenderState::Visible)),
             tray_state: Rc::new(tray_state),
         }
+    }
+
+    /// Apply the window policy after a tray action. Always runs on the event
+    /// loop, which is where the `Rc`-owned delivery state lives.
+    fn set_window_hidden(&self, hidden: bool) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if let Ok(mut controller) = self.controller.lock() {
+            controller.set_window_hidden(hidden);
+        }
+        apply_window_policy(&window, &self.controller, self.visibility.as_ref());
+    }
+
+    fn show_window(&self) {
+        self.set_window_hidden(false);
+    }
+
+    fn toggle_window(&self) {
+        // Do not ask the backend whether the window is mapped: under some
+        // compositors `is_visible()` reports false while the window is on
+        // screen, which would make every toggle "show" again. The controller's
+        // own flag is the state this application last applied.
+        let hidden = self
+            .controller
+            .lock()
+            .map(|controller| controller.window_hidden())
+            .unwrap_or(false);
+        self.set_window_hidden(!hidden);
+    }
+
+    fn refresh_now(&self) {
+        let Some(application) = self.application.as_ref() else {
+            return;
+        };
+        if let Err(error) = application.submit(ApplicationCommand::Refresh) {
+            show_submit_error(&self.window, &self.controller, error);
+        }
+    }
+
+    fn quit_app(&self) {
+        if let Some(tray) = self.tray.as_ref() {
+            tray.set_shown(false);
+        }
+        let _ = slint::quit_event_loop();
     }
 
     fn deliver(&self) {

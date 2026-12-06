@@ -80,6 +80,16 @@ pixels are produced deterministically and tested; how a given desktop renders a
   gesture itself is **ASSUMED** on Windows and Linux; it cannot be exercised
   without a desktop session.
 
+  **Linux observation (Slint 1.18 / ksni 0.3.7):** a direct
+  `org.kde.StatusNotifierItem.Activate` call reaches ksni's service but does not
+  invoke the Rust `clicked` handler, so left-click has no effect on this build.
+  The menu is unaffected: `Refresh` and `Quit` dispatch correctly through the
+  same D-Bus item, and the badge/tooltip/icon properties are populated. The
+  toggle handler also used to invert the state (`!is_visible()`), which made
+  every activation a no-op even when delivered; it now toggles from the
+  controller's own hidden flag, which does not trust the compositor's mapping
+  report.
+
 **macOS limitation, from Slint's own item contract:** when a menu is attached,
 AppKit pops the menu on left click and `clicked` never fires. Since the menu is a
 requirement, macOS gets menu-on-click; there is no toggle there. This is a

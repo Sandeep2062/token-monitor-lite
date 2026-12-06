@@ -991,13 +991,25 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 18px;
                             Text { text: "Clients"; color: Theme.text; font-size: 13px; width: 100px; vertical-alignment: center; }
-                            for client in root.settings-clients : Button {
-                                text: client.label + (client.enabled ? "  · Enabled" : "  · Disabled") + (client.committed == client.enabled ? "" : "  · edited");
-                                accessible-role: button;
-                                accessible-label: self.text;
-                                clicked => { root.settings-client-changed(client.id, !client.enabled); }
+                            // The catalog tracks 54 clients; a plain row clips most
+                            // of them past the window edge and makes the toggles
+                            // unreachable. Drag (or wheel) the strip sideways.
+                            Flickable {
+                                height: 34px;
+                                horizontal-stretch: 1;
+                                content-width: clients-strip.preferred-width;
+                                content-height: clients-strip.preferred-height;
+                                interactive: true;
+                                clients-strip := HorizontalLayout {
+                                    spacing: 8px;
+                                    for client in root.settings-clients : Button {
+                                        text: client.label + (client.enabled ? "  · Enabled" : "  · Disabled") + (client.committed == client.enabled ? "" : "  · edited");
+                                        accessible-role: button;
+                                        accessible-label: self.text;
+                                        clicked => { root.settings-client-changed(client.id, !client.enabled); }
+                                    }
+                                }
                             }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
                         }
                         HorizontalLayout {
                             spacing: 12px;

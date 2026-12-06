@@ -71,18 +71,24 @@ impl HostPaths {
             "HOME"
         })
         .ok_or(DiscoveryError::RequiredRootUnavailable)?;
-        let enabled_clients = env::var("TOKEN_MONITOR_CLIENTS")
-            .ok()
-            .into_iter()
-            .flat_map(|value| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_lowercase)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        // Unset means "every client the catalog tracks": a fresh desktop install
+        // has no saved selection yet, and scanning nothing would leave Settings
+        // with no source to select. An explicitly set variable — including the
+        // empty string — is honoured exactly, which is how the headless agent's
+        // "collect nothing" and any narrowed desktop run stay possible.
+        let enabled_clients = match env::var_os("TOKEN_MONITOR_CLIENTS") {
+            Some(value) => value
+                .to_string_lossy()
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_lowercase)
+                .collect(),
+            None => crate::catalog::client_ids()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        };
         let env_paths = [
             "CLINE_DIR",
             "CLINE_DATA_DIR",

@@ -85,10 +85,11 @@ pub fn catalog() -> &'static Catalog {
 
 /// Every client id the catalog tracks.
 ///
-/// The headless agent needs this because discovery treats an *empty* enabled set
-/// as "collect nothing" — the desktop fills it from saved settings, but a CLI run
-/// with no configured selection has to ask the catalog instead of inventing a
-/// list. Deriving it here keeps the catalog the single source of truth.
+/// Discovery falls back to this list when `TOKEN_MONITOR_CLIENTS` is unset, so
+/// a fresh desktop install has sources to select. The headless agent asks for
+/// it explicitly for the same reason, and an explicitly empty variable still
+/// means "collect nothing". Deriving it here keeps the catalog the single
+/// source of truth.
 pub fn client_ids() -> Vec<&'static str> {
     catalog()
         .clients
